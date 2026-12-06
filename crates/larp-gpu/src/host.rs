@@ -732,6 +732,20 @@ pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
 }
 
+/// `LARP_D3D12_DEBUG`: whether the D3D12 debug layer is asked for. Read once
+/// per run, so device creation and the pipeline watchdog see one answer.
+pub(crate) fn d3d12_debug_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_D3D12_DEBUG"))
+}
+
+/// `LARP_D3D12_GBV`: whether GPU-based validation is asked for, which acts
+/// only with the debug layer on ([`d3d12_debug_on`]). Read once per run.
+pub(crate) fn d3d12_gbv_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| d3d12_debug_on() && larp_core::switch::on("LARP_D3D12_GBV"))
+}
+
 /// `LARP_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
 /// logged as they are made and as they go ([`note_buffer`], [`note_texture`]).
 fn notes_on() -> bool {
@@ -1860,7 +1874,7 @@ fn create() -> windows::core::Result<Host> {
     unsafe {
         // The debug layer under its switch, in every build: a fault that
         // shows only at a release build's frame times is looked for there.
-        let debug = larp_core::switch::on("LARP_D3D12_DEBUG");
+        let debug = d3d12_debug_on();
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
@@ -1879,7 +1893,7 @@ fn create() -> windows::core::Result<Host> {
             // descriptor heap indices and the like become messages naming
             // the command instead of page faults. Without state tracking
             // (directly indexed textures are not transitioned).
-            if larp_core::switch::on("LARP_D3D12_GBV")
+            if d3d12_gbv_on()
                 && let Some(l) = &layer
             {
                 if let Ok(d1) = l.cast::<ID3D12Debug1>() {
