@@ -429,8 +429,7 @@ pub(crate) fn feed_watchdog_at(at: usize) {
 fn feeds_always() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("LARP_D3D12_DEBUG").is_some()
-            && std::env::var_os("LARP_D3D12_GBV").is_some()
+        larp_core::switch::on("LARP_D3D12_DEBUG") && larp_core::switch::on("LARP_D3D12_GBV")
     })
 }
 
