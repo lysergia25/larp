@@ -45,8 +45,8 @@ pub(crate) fn counts() -> (u64, u64) {
 /// (`larp_shader::sources`: the rules by hash are not among them, each
 /// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
 /// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
-/// end of the title's slots there, the clean-up passes, and every
-/// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
+/// end of the title's slots there, the clean-up passes, whether loops
+/// report, and every `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -85,6 +85,10 @@ fn build() -> &'static [u8; 32] {
             }
             hash.update(&[0]);
         }
+        // And what the loop report's switch was read as: its words are read
+        // outside the translator's sources (`larp_core::switch`), so their
+        // meaning can change without the sources or the raw value changing.
+        hash.update(&[u8::from(larp_shader::emit::loop_report())]);
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
