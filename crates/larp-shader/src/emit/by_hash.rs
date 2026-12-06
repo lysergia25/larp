@@ -427,9 +427,17 @@ pub(super) const LOOPS_OPEN: &[u64] = &[
     0xbe6ce5d849d51127, // CS_ShadowRenderTiledCascadesCB
 ];
 
-/// Whether the program in `c` is one of [`LOOPS_OPEN`].
+/// Whether the program in `c` is one of [`LOOPS_OPEN`] and their switch is on.
 pub(super) fn loops_open(c: &Container) -> bool {
-    LOOPS_OPEN.contains(&hash(c))
+    tiled_shadow_exact() && LOOPS_OPEN.contains(&hash(c))
+}
+
+/// `LARP_SHADER_TILED_SHADOW_EXACT=0` keeps the cautious stall guard for the [`LOOPS_OPEN`]
+/// programs, so they take the approximate local-waves form: for telling a fault of their exact
+/// form from one elsewhere. On unless `0`; one of [`crate::SWITCHES`].
+fn tiled_shadow_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_SHADER_TILED_SHADOW_EXACT").is_none_or(|v| v != "0"))
 }
 
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
@@ -592,5 +600,38 @@ impl Feed {
         for item in items {
             each(self, item);
         }
+    }
+}
+
+#[cfg(test)]
+mod loops_open_tests {
+    use super::{LOOPS_OPEN, STRIPPED_GONE};
+
+    /// CS_RayPrePass_Alpha: its form without the cautious stall guard stops the card (Xid 109).
+    const RAY_PRE_PASS_ALPHA: u64 = 0xd2b169b82f67ec5b;
+    /// CS_TV_Tiled: a tiled program of [`STRIPPED_GONE`] that is not a shadow program.
+    const TV_TILED: u64 = 0x5dc3b25986622949;
+
+    #[test]
+    fn loops_open_is_the_nine_tiled_shadow_programs_only() {
+        assert_eq!(LOOPS_OPEN.len(), 9, "the tiled shadow programs, no more");
+        for h in LOOPS_OPEN {
+            assert!(
+                STRIPPED_GONE.contains(h),
+                "{h:016x} is not one of STRIPPED_GONE"
+            );
+        }
+        assert!(
+            STRIPPED_GONE.contains(&TV_TILED),
+            "decoy must be a STRIPPED_GONE program"
+        );
+        assert!(
+            !LOOPS_OPEN.contains(&TV_TILED),
+            "CS_TV_Tiled keeps the stall guard"
+        );
+        assert!(
+            !LOOPS_OPEN.contains(&RAY_PRE_PASS_ALPHA),
+            "CS_RayPrePass_Alpha keeps it"
+        );
     }
 }
