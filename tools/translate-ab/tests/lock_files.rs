@@ -45,9 +45,12 @@ fn shared_crates_are_at_larps_versions() {
 
 #[test]
 fn a_version_larp_does_not_have_is_drift() {
-    let larp = "[[package]]\nname = \"blake3\"\nversion = \"1.8.7\"\n\n[[package]]\nname = \"syn\"\nversion = \"2.0.1\"\n\n[[package]]\nname = \"syn\"\nversion = \"3.0.1\"\n";
-    let same = "[[package]]\nname = \"syn\"\nversion = \"3.0.1\"\n\n[[package]]\nname = \"only-here\"\nversion = \"1.0.0\"\n";
-    assert!(drift(same, larp).is_empty());
-    let newer = "[[package]]\nname = \"blake3\"\nversion = \"1.8.8\"\n";
-    assert_eq!(drift(newer, larp).len(), 1);
+    let package = |name: &str, version: &str| {
+        format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n\n")
+    };
+    let larp = package("blake3", "1.8.7") + &package("syn", "2.0.1") + &package("syn", "3.0.1");
+    let same = package("syn", "3.0.1") + &package("only-here", "1.0.0");
+    assert!(drift(&same, &larp).is_empty());
+    let newer = package("blake3", "1.8.8");
+    assert_eq!(drift(&newer, &larp).len(), 1);
 }
