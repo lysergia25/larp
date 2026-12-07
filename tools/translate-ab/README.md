@@ -39,7 +39,9 @@ Measured on the title's shader file (26,084 programs) on a 32-thread desktop, th
   runs 9 s (nvidia) and 13 s (amd), both builds about 35 s;
 - one executable on both sides (`--base-exe`/`--head-exe`, `--host both`, nothing built):
   6 min 34 s;
-- cached: 0.3 s.
+- cached: 0.3 s, before the shader file was keyed by its bytes; reading them for the key adds
+  0.27-0.55 s (BLAKE3 on one thread over its 411.7 MB, five reads, the first the slowest) to
+  every run the keys alone do not settle, cached or not.
 
 Each side is one full translation plus a build of `translate-native` in a worktree of the
 revision, into a target folder of its own (`--locked`, so by the revision's own lock file).
@@ -55,8 +57,9 @@ to skip) by two keys read from the revision's files with git, without building i
   `crates/larp-shader/Cargo.toml`, this directory with its `Cargo.lock`, `rust-toolchain.toml`
   and the root `Cargo.toml`);
 
-plus the host, `--jobs`, the `LARP_*` and `RUSTFLAGS` variables, and the shader file's size and
-modification time. So:
+plus the host, `--jobs`, the `LARP_*` and `RUSTFLAGS` variables, and the shader file's path and
+BLAKE3 digest of its bytes (not its size and modification time: a `touch` is the same input, other
+bytes of the same length written within a second are not). So:
 
 - two revisions with both keys equal (a docs, app or test-only change outside those crates) are
   reported "translation unchanged (same shader key ..., same build inputs)" in a fraction of a

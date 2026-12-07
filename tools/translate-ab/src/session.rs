@@ -354,8 +354,8 @@ fn default_cache_dir() -> Option<PathBuf> {
         .map(|d| d.join("translate-ab"))
 }
 
-/// Every file under the given paths, with what shows that it changed. Links in folders are
-/// followed only to files, as `translate-native` reads them.
+/// Every file under the given paths, with a digest of its bytes. Links in folders are followed
+/// only to files, as `translate-native` reads them.
 fn input_files(paths: &[PathBuf]) -> std::io::Result<Vec<InputFile>> {
     fn walk(p: &Path, meta: std::fs::Metadata, out: &mut Vec<InputFile>) -> std::io::Result<()> {
         if meta.is_dir() {
@@ -371,14 +371,11 @@ fn input_files(paths: &[PathBuf]) -> std::io::Result<Vec<InputFile>> {
                 walk(&path, meta, out)?;
             }
         } else if meta.is_file() {
-            let mtime = meta
-                .modified()?
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
+            let mut hasher = blake3::Hasher::new();
+            hasher.update_reader(std::fs::File::open(p)?)?;
             out.push(InputFile {
                 path: p.display().to_string(),
-                size: meta.len(),
-                mtime_secs: mtime,
+                digest: hasher.finalize().to_hex().to_string(),
             });
         }
         Ok(())
@@ -906,8 +903,11 @@ mod tests {
         let got = got.unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(
-            (got[0].path.as_str(), got[0].size),
-            (dir.join("sub/a.bin").to_str().unwrap(), 2)
+            (got[0].path.as_str(), got[0].digest.as_str()),
+            (
+                dir.join("sub/a.bin").to_str().unwrap(),
+                blake3::hash(&[1, 2]).to_hex().as_str()
+            )
         );
     }
 
@@ -1005,5 +1005,34 @@ mod tests {
         for name in ["base-wt", "head-wt", "target", "notes.txt", "base"] {
             assert!(!is_scratch_file(name), "{name}");
         }
+    }
+
+    #[test]
+    fn the_key_changes_with_a_files_bytes_alone() {
+        let dir = std::env::temp_dir().join(format!("translate-ab-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("shaders.rpf");
+        std::fs::write(&file, b"aaaa").unwrap();
+        let key = || {
+            cache::key_text(&KeyParts {
+                inputs: input_files(std::slice::from_ref(&file)).unwrap(),
+                ..KeyParts::default()
+            })
+        };
+        let before = key();
+        let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::write(&file, b"bbbb").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        let meta = std::fs::metadata(&file).unwrap();
+        let after = key();
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Only the bytes differ (positive control: size and time are as they were).
+        assert_eq!((meta.len(), meta.modified().unwrap()), (4, mtime));
+        assert_ne!(before, after);
     }
 }

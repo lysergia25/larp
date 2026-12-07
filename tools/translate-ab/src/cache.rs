@@ -107,8 +107,9 @@ pub fn decode(text: &str) -> Result<Pass, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputFile {
     pub path: String,
-    pub size: u64,
-    pub mtime_secs: u64,
+    /// BLAKE3 of its bytes, in hex: a file rewritten with other bytes of the same length within
+    /// the second its time is kept to is another input.
+    pub digest: String,
 }
 
 /// Everything a pass depends on besides the revision's code.
@@ -145,7 +146,7 @@ pub fn key_text(k: &KeyParts) -> String {
         let _ = writeln!(out, "env {n}={v}");
     }
     for f in inputs {
-        let _ = writeln!(out, "file {} {} {}", f.path, f.size, f.mtime_secs);
+        let _ = writeln!(out, "file {} {}", f.path, f.digest);
     }
     out
 }
@@ -226,13 +227,11 @@ mod tests {
             inputs: vec![
                 InputFile {
                     path: "/b".into(),
-                    size: 2,
-                    mtime_secs: 3,
+                    digest: "02".into(),
                 },
                 InputFile {
                     path: "/a".into(),
-                    size: 1,
-                    mtime_secs: 3,
+                    digest: "01".into(),
                 },
             ],
             jobs: None,
@@ -257,8 +256,7 @@ mod tests {
             Box::new(|k| k.host = "amd".into()),
             Box::new(|k| k.env.push(("LARP_NEW".into(), "1".into()))),
             Box::new(|k| k.env[0].1 = "other".into()),
-            Box::new(|k| k.inputs[0].size += 1),
-            Box::new(|k| k.inputs[0].mtime_secs += 1),
+            Box::new(|k| k.inputs[0].digest = "03".into()),
             Box::new(|k| k.inputs[0].path = "/c".into()),
             Box::new(|k| drop(k.inputs.pop())),
             Box::new(|k| k.jobs = Some(4)),
