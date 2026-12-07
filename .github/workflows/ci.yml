@@ -169,6 +169,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Detect docs/locales-only PR (fast path)
         id: filter
@@ -280,6 +281,10 @@ jobs:
           jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable)
             | "\(.manifest_path)\t\(.executable)"' "$RUNNER_TEMP/build.json" > "$RUNNER_TEMP/tests.tsv"
           cat "$RUNNER_TEMP/tests.tsv"
+          if [ ! -s "$RUNNER_TEMP/tests.tsv" ]; then
+            echo "::error::no test binaries found in the cargo build output"
+            exit 1
+          fi
 
       - name: Create a Wine prefix for this job
         if: steps.filter.outputs.code_changed == 'true'
@@ -330,6 +335,12 @@ jobs:
           VKD3D_SHADER_CACHE_PATH: "0"
         run: |
           set +e -u
+          expected="$(wc -l < "$RUNNER_TEMP/tests.tsv")"
+          if [ "$expected" -eq 0 ]; then
+            echo "::error::no test binaries found"
+            exit 1
+          fi
+          ran=0
           table="| Test binary | Exit | Passed | Failed | Ignored | Skipped |"$'\n'"|---|---|---|---|---|---|"
           bad=()
           while IFS=$'\t' read -r manifest exe; do
@@ -339,8 +350,14 @@ jobs:
             (cd "$(dirname "$manifest")" &&
               CARGO_MANIFEST_DIR="$PWD" wine "$exe") > "$log" 2>&1
             code=$?
+            # A test binary's output is untrusted text: stop workflow-command
+            # processing while it is replayed (the token is unguessable).
+            token="$(openssl rand -hex 16)"
+            echo "::stop-commands::$token"
             cat "$log"
+            echo "::$token::"
             echo "::endgroup::"
+            ran=$((ran + 1))
             result="$(grep '^test result: ' "$log")"
             count() { sed -n "s/.* \([0-9]*\) $1.*/\1/p" <<< "$result"; }
             if [ -n "$result" ]; then
@@ -357,6 +374,10 @@ jobs:
           wineserver -k
           echo "$table"
           echo "$table" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$ran" -lt "$expected" ]; then
+            echo "::error::ran $ran of $expected test binaries"
+            exit 1
+          fi
           if [ ${#bad[@]} -ne 0 ]; then
             echo "Failed under Wine: ${bad[*]}"
             exit 1
