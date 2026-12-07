@@ -358,24 +358,27 @@ fn default_cache_dir() -> Option<PathBuf> {
 }
 
 /// Every file under the given paths, with a digest of its bytes. Links in folders are followed
-/// only to files, as `translate-native` reads them.
+/// only to files, and a path that cannot be read is an error naming it, as `translate-native`
+/// reads them.
 fn input_files(paths: &[PathBuf]) -> std::io::Result<Vec<InputFile>> {
     fn walk(p: &Path, meta: std::fs::Metadata, out: &mut Vec<InputFile>) -> std::io::Result<()> {
         if meta.is_dir() {
-            for entry in std::fs::read_dir(p)? {
-                let path = entry?.path();
-                let mut meta = std::fs::symlink_metadata(&path)?;
+            for entry in std::fs::read_dir(p).map_err(at(p))? {
+                let path = entry.map_err(at(p))?.path();
+                let mut meta = std::fs::symlink_metadata(&path).map_err(at(&path))?;
                 if meta.is_symlink() {
-                    match std::fs::metadata(&path) {
-                        Ok(target) if target.is_file() => meta = target,
-                        _ => continue,
+                    let target = std::fs::metadata(&path).map_err(at(&path))?;
+                    if !target.is_file() {
+                        continue;
                     }
+                    meta = target;
                 }
                 walk(&path, meta, out)?;
             }
         } else if meta.is_file() {
             let mut hasher = blake3::Hasher::new();
-            hasher.update_reader(std::fs::File::open(p)?)?;
+            let file = std::fs::File::open(p).map_err(at(p))?;
+            hasher.update_reader(file).map_err(at(p))?;
             out.push(InputFile {
                 path: p.display().to_string(),
                 digest: hasher.finalize().to_hex().to_string(),
@@ -383,9 +386,13 @@ fn input_files(paths: &[PathBuf]) -> std::io::Result<Vec<InputFile>> {
         }
         Ok(())
     }
+    /// The error, with the path it was met at.
+    fn at(path: &Path) -> impl FnOnce(std::io::Error) -> std::io::Error + '_ {
+        move |e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+    }
     let mut out = Vec::new();
     for p in paths {
-        walk(p, std::fs::metadata(p)?, &mut out)?;
+        walk(p, std::fs::metadata(p).map_err(at(p))?, &mut out)?;
     }
     Ok(out)
 }
@@ -512,18 +519,23 @@ fn execute(inv: &Invocation) -> Result<(u64, Listing), Failure> {
     let stdout = stdout.join().unwrap_or_default();
     let stderr = stderr.join().unwrap_or_default();
     let listing = parse_listing(&String::from_utf8_lossy(&stdout));
-    if listing.counts.is_none() {
-        let err = String::from_utf8_lossy(&stderr);
-        let tail: Vec<&str> = err.lines().rev().take(5).collect();
-        return fail(
-            format!(
-                "translate-native printed no summary ({status}); stderr ends: {}",
-                tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
-            ),
-            ERROR,
-        );
-    }
-    Ok((wall_us, listing))
+    // A failed run's listing is not the whole pass, summary or not.
+    let problem = if !status.success() {
+        "failed"
+    } else if listing.counts.is_none() {
+        "printed no summary"
+    } else {
+        return Ok((wall_us, listing));
+    };
+    let err = String::from_utf8_lossy(&stderr);
+    let tail: Vec<&str> = err.lines().rev().take(5).collect();
+    fail(
+        format!(
+            "translate-native {problem} ({status}); stderr ends: {}",
+            tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+        ),
+        ERROR,
+    )
 }
 
 /// Writes the container hashes of the selected programs, as one side's pass lists them, for
@@ -912,6 +924,49 @@ mod tests {
         );
     }
 
+    /// A translate-native that fails fails the run, summary or not: what it printed is not the
+    /// whole pass.
+    #[cfg(unix)]
+    #[test]
+    fn a_translate_native_that_fails_fails_the_run() {
+        let _flag = STOP_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        let sh = |script: &str| Invocation {
+            program: "sh".into(),
+            args: vec!["-c".into(), script.into()],
+            env: Vec::new(),
+            unset: Vec::new(),
+        };
+        let summary = "echo 'programs     0 translated of 0 (0 IR instructions)'";
+        assert!(execute(&sh(summary)).is_ok(), "positive control");
+        for script in [
+            format!("{summary}; echo 'translate-native: shaders.bin: denied' >&2; exit 2"),
+            "echo 'translate-native: shaders.bin: denied' >&2; exit 2".to_owned(),
+        ] {
+            match execute(&sh(&script)) {
+                Ok(_) => panic!("{script}: the run went on"),
+                Err(f) => {
+                    assert_eq!(f.code, ERROR, "{script}: {}", f.message);
+                    assert!(f.message.contains("shaders.bin: denied"), "{}", f.message);
+                }
+            }
+        }
+    }
+
+    /// The key reads the inputs as translate-native does: a link in a folder that leads nowhere is
+    /// an error in both, or a cached pass would hide what an uncached run stops at.
+    #[cfg(unix)]
+    #[test]
+    fn input_files_stop_at_a_broken_link() {
+        let dir = std::env::temp_dir().join(format!("translate-ab-broken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("shaders.bin");
+        std::os::unix::fs::symlink(dir.join("gone.bin"), &link).unwrap();
+        let got = input_files(std::slice::from_ref(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let e = got.expect_err("a broken link is an error");
+        assert!(e.to_string().contains(&link.display().to_string()), "{e}");
+    }
+
     #[test]
     fn the_cache_keeps_the_entries_used_last() {
         let at = |s: u64| UNIX_EPOCH + Duration::from_secs(s);
@@ -950,8 +1005,13 @@ mod tests {
         assert_eq!(kept, [true, false, true, true]);
     }
 
+    /// Held by tests that set the stop flag or run a child (which looks at it), so one test's stop
+    /// is not another's.
+    static STOP_FLAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn a_stop_is_noticed_between_steps() {
+        let _flag = STOP_FLAG.lock().unwrap_or_else(|e| e.into_inner());
         assert!(checkpoint().is_ok());
         interrupt::set(true);
         let stopped = checkpoint();

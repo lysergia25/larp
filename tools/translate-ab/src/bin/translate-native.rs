@@ -110,35 +110,45 @@ fn parse_only(text: &str) -> HashSet<String> {
 }
 
 /// The files under `root` (itself, if it is one), sorted. A link given as `root` is followed;
-/// links met inside folders only when they lead to a file, so a link back up cannot loop.
-fn files(root: &Path, out: &mut Vec<PathBuf>) {
-    walk(root, std::fs::metadata(root), out);
+/// links met inside folders only when they lead to a file, so a link back up cannot loop. A path
+/// that cannot be read (a missing root, a folder or entry that cannot be listed, a link inside a
+/// folder that leads nowhere) is an error naming it: skipped, its programs would go unlisted.
+fn files(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    walk(root, std::fs::metadata(root).map_err(at(root))?, out)
 }
 
-fn walk(path: &Path, meta: std::io::Result<std::fs::Metadata>, out: &mut Vec<PathBuf>) {
-    let Ok(meta) = meta else {
-        return;
-    };
+/// What an I/O error at `path` reads as.
+fn at(path: &Path) -> impl FnOnce(std::io::Error) -> String + '_ {
+    move |e| format!("{}: {e}", path.display())
+}
+
+fn walk(path: &Path, meta: std::fs::Metadata, out: &mut Vec<PathBuf>) -> Result<(), String> {
     if meta.is_dir() {
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .collect();
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(path).map_err(at(path))? {
+            entries.push(entry.map_err(at(path))?.path());
+        }
         entries.sort();
         for e in entries {
-            let meta = std::fs::symlink_metadata(&e).and_then(|m| {
-                if m.is_symlink() {
-                    std::fs::metadata(&e).map(|t| if t.is_file() { t } else { m })
-                } else {
-                    Ok(m)
+            let mut meta = std::fs::symlink_metadata(&e).map_err(at(&e))?;
+            if meta.is_symlink() {
+                let target = std::fs::metadata(&e).map_err(at(&e))?;
+                if !target.is_file() {
+                    continue;
                 }
-            });
-            walk(&e, meta, out);
+                meta = target;
+            }
+            walk(&e, meta, out)?;
         }
     } else if meta.is_file() && meta.len() <= MAX_FILE {
         out.push(path.to_owned());
     }
+    Ok(())
+}
+
+/// The bytes of `file`, or the end of the run: read as empty, it would list no programs.
+fn read(file: &Path) -> Vec<u8> {
+    std::fs::read(file).unwrap_or_else(|e| fatal(&at(file)(e)))
 }
 
 fn main() {
@@ -174,13 +184,13 @@ fn main() {
     let total = Mutex::new(Tally::default());
     let mut all = Vec::new();
     for root in &paths {
-        files(root, &mut all);
+        files(root, &mut all).unwrap_or_else(|e| fatal(&e));
     }
     // Which of the containers with the same bytes is translated, decided before any is.
     let mut idents = Vec::new();
     let mut counts = Vec::new();
     for file in &all {
-        let data = std::fs::read(file).unwrap_or_default();
+        let data = read(file);
         let jobs = sources(&data);
         counts.push(jobs.len());
         idents.extend(in_parallel(threads, &jobs, ident));
@@ -188,7 +198,7 @@ fn main() {
     let keep = winners(&idents);
     let mut first = 0;
     for (file, count) in all.iter().zip(counts) {
-        let data = std::fs::read(file).unwrap_or_default();
+        let data = read(file);
         let jobs = sources(&data);
         if jobs.len() != count {
             fatal(&format!("{} changed while it was read", file.display()));
@@ -524,8 +534,9 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&dir, dir.join("sub/up")).unwrap();
         let mut out = Vec::new();
-        files(&dir, &mut out);
+        let got = files(&dir, &mut out);
         std::fs::remove_dir_all(&dir).unwrap();
+        got.unwrap();
         assert_eq!(out, [dir.join("a.bin"), dir.join("sub/b.bin")]);
     }
 }

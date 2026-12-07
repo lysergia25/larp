@@ -28,6 +28,10 @@ The report is markdown for the PR: the passes' wall times, the programs whose ou
 the timing of the changed programs and of the sample (median, min - max, and how far unchanged
 programs moved by themselves: a change within that is not one).
 
+The paths given may be files or folders; links inside folders are followed only to files. A
+path the tool cannot read (missing, unreadable, or a link that leads nowhere) stops the run with
+an error naming it, rather than counting as a file with no programs.
+
 ## Cost
 
 Measured on the title's whole shader file on a 32-thread desktop, the tool held to
