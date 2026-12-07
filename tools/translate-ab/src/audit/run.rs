@@ -680,7 +680,7 @@ pub fn run(o: &Options) -> Result<i32, Failure> {
         })
         .collect();
     let meta = Meta {
-        rev: rev.label.clone(),
+        rev: o.rev.clone(),
         commit: rev.hash.clone(),
         tool: tool_rev.label.clone(),
         archives: archives(&ctx.inputs),

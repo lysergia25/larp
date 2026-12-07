@@ -297,7 +297,7 @@ pub fn replacement(
         return (ReplacementVerdict::Blocked, evidence.join("; "));
     }
     if sites {
-        evidence.push("SITES pair: the translation substitutes its walks".to_owned());
+        evidence.push("SITES pair: SITES has an entry for it".to_owned());
     }
     if !tables.is_empty() {
         let names: Vec<&str> = tables.into_iter().collect();
