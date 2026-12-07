@@ -20,7 +20,7 @@ pub struct Failure {
     pub code: i32,
 }
 
-fn fail<T>(message: impl Display, code: i32) -> Result<T, Failure> {
+pub fn fail<T>(message: impl Display, code: i32) -> Result<T, Failure> {
     Err(Failure {
         message: message.to_string(),
         code,
@@ -28,8 +28,8 @@ fn fail<T>(message: impl Display, code: i32) -> Result<T, Failure> {
 }
 
 /// Exit status for a revision that does not build, which `git bisect run` reads as "skip".
-const BUILD_FAILED: i32 = 125;
-const ERROR: i32 = 2;
+pub const BUILD_FAILED: i32 = 125;
+pub const ERROR: i32 = 2;
 /// What a shell reports for a run stopped by Ctrl-C.
 const INTERRUPTED: i32 = 130;
 
@@ -37,7 +37,7 @@ const INTERRUPTED: i32 = 130;
 /// handler only says so, and the tool looks at it between steps and while it waits for a child.
 /// A second signal does not wait: it kills the running child's group and exits at once (leaving
 /// the worktrees to `git worktree prune`).
-mod interrupt {
+pub mod interrupt {
     use std::process::Child;
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
@@ -111,14 +111,14 @@ mod interrupt {
 }
 
 /// Stops between steps once the tool is told to.
-fn checkpoint() -> Result<(), Failure> {
+pub fn checkpoint() -> Result<(), Failure> {
     if interrupt::requested() {
         return fail("interrupted", INTERRUPTED);
     }
     Ok(())
 }
 
-fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
+pub fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(cmd, 0);
     let child = cmd.spawn()?;
@@ -127,7 +127,7 @@ fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
 }
 
 /// Waits for `child`, ending it (and returning the interruption) when this tool is told to stop.
-fn wait(child: &mut Child) -> Result<ExitStatus, Failure> {
+pub fn wait(child: &mut Child) -> Result<ExitStatus, Failure> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -146,7 +146,7 @@ fn wait(child: &mut Child) -> Result<ExitStatus, Failure> {
     }
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String, Failure> {
+pub fn git(dir: &Path, args: &[&str]) -> Result<String, Failure> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -167,18 +167,18 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, Failure> {
 }
 
 /// A revision: how the report names it, and its commit.
-struct Revision {
-    label: String,
-    hash: String,
+pub struct Revision {
+    pub label: String,
+    pub hash: String,
 }
 
 /// Removes what a session made, unless asked to keep it.
-struct Cleanup {
-    repo: PathBuf,
+pub struct Cleanup {
+    pub repo: PathBuf,
     /// The session's own folder (`work_dir`): removed whole.
-    work: PathBuf,
-    worktrees: Vec<PathBuf>,
-    keep: bool,
+    pub work: PathBuf,
+    pub worktrees: Vec<PathBuf>,
+    pub keep: bool,
 }
 
 impl Drop for Cleanup {
@@ -202,7 +202,7 @@ impl Drop for Cleanup {
 /// the given folder itself, so the next such run builds incrementally (nothing is removed).
 /// Otherwise a new folder of this session's own in it (or in the temp folder), which the
 /// cleanup removes whole: what else is in the work folder is never touched.
-fn work_dir(given: Option<&Path>, keep: bool) -> std::io::Result<PathBuf> {
+pub fn work_dir(given: Option<&Path>, keep: bool) -> std::io::Result<PathBuf> {
     let dir = match given {
         Some(work) if keep => {
             std::fs::create_dir_all(work)?;
@@ -224,7 +224,7 @@ fn work_dir(given: Option<&Path>, keep: bool) -> std::io::Result<PathBuf> {
 }
 
 /// The executable a build leaves in the target folder.
-fn exe_file() -> &'static str {
+pub fn exe_file() -> &'static str {
     if cfg!(windows) {
         "translate-native.exe"
     } else {
@@ -232,7 +232,7 @@ fn exe_file() -> &'static str {
     }
 }
 
-fn resolve(which: &str, rev: &str, repo: &Path) -> Result<Revision, Failure> {
+pub fn resolve(which: &str, rev: &str, repo: &Path) -> Result<Revision, Failure> {
     let hash = git(
         repo,
         &[
@@ -258,7 +258,7 @@ fn resolve(which: &str, rev: &str, repo: &Path) -> Result<Revision, Failure> {
 }
 
 /// How a revision's `translate-native` is built, from its worktree.
-const BUILD_ARGS: [&str; 7] = [
+pub const BUILD_ARGS: [&str; 7] = [
     "build",
     "--release",
     "--locked",
@@ -345,7 +345,7 @@ impl Builder<'_> {
 }
 
 /// The folder translate-ab keeps its cache in.
-fn default_cache_dir() -> Option<PathBuf> {
+pub fn default_cache_dir() -> Option<PathBuf> {
     let var = |n: &str| {
         std::env::var_os(n)
             .filter(|v| !v.is_empty())
@@ -359,7 +359,7 @@ fn default_cache_dir() -> Option<PathBuf> {
 
 /// Every file under the given paths, with a digest of its bytes. Links in folders are followed
 /// only to files, as `translate-native` reads them.
-fn input_files(paths: &[PathBuf]) -> std::io::Result<Vec<InputFile>> {
+pub fn input_files(paths: &[PathBuf]) -> std::io::Result<Vec<InputFile>> {
     fn walk(p: &Path, meta: std::fs::Metadata, out: &mut Vec<InputFile>) -> std::io::Result<()> {
         if meta.is_dir() {
             for entry in std::fs::read_dir(p)? {
@@ -391,7 +391,7 @@ fn input_files(paths: &[PathBuf]) -> std::io::Result<Vec<InputFile>> {
 }
 
 /// The variables larp and its build see that the tool does not set itself.
-fn inherited_env() -> Vec<(String, String)> {
+pub fn inherited_env() -> Vec<(String, String)> {
     std::env::vars()
         .filter(|(k, _)| k.starts_with("LARP_") || k == "RUSTFLAGS")
         .filter(|(k, _)| k != "LARP_SHADER_REPLACE" && k != "LARP_HOST_MAX_WAVE")
@@ -402,7 +402,7 @@ fn inherited_env() -> Vec<(String, String)> {
 const CACHE_KEEP: usize = 20;
 
 /// A folder of the cache, with the text that says what it is for.
-struct Entry {
+pub struct Entry {
     root: PathBuf,
     prefix: String,
     dir: PathBuf,
@@ -410,7 +410,7 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(root: &Path, prefix: &str, key: String) -> Entry {
+    pub fn new(root: &Path, prefix: &str, key: String) -> Entry {
         Entry {
             root: root.to_owned(),
             prefix: prefix.to_owned(),
@@ -420,7 +420,7 @@ impl Entry {
     }
 
     /// The entry's file, if it is there and the entry is for this key; marks the entry used.
-    fn file(&self, name: &str) -> Option<PathBuf> {
+    pub fn file(&self, name: &str) -> Option<PathBuf> {
         let key_file = self.dir.join("key.txt");
         let stored = std::fs::read_to_string(&key_file).ok()?;
         let file = self.dir.join(name);
@@ -435,7 +435,7 @@ impl Entry {
     }
 
     /// Writes the entry's file, under a name of its own until it is whole.
-    fn put(
+    pub fn put(
         &self,
         name: &str,
         write: impl FnOnce(&Path) -> std::io::Result<()>,
@@ -492,7 +492,7 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Ve
 }
 
 /// One translate-native run: how long it took and what it listed.
-fn execute(inv: &Invocation) -> Result<(u64, Listing), Failure> {
+pub fn execute(inv: &Invocation) -> Result<(u64, Listing), Failure> {
     checkpoint()?;
     let mut cmd = Command::new(&inv.program);
     cmd.args(&inv.args)
@@ -541,9 +541,9 @@ fn write_only(path: &Path, pass: &Pass, selection: &Selection) -> Result<usize, 
 }
 
 /// A revision's files, from git.
-struct GitTree<'a> {
-    repo: &'a Path,
-    rev: &'a str,
+pub struct GitTree<'a> {
+    pub repo: &'a Path,
+    pub rev: &'a str,
 }
 
 impl Tree for GitTree<'_> {

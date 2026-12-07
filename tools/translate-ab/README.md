@@ -119,3 +119,63 @@ folder to empty it.
 
 It builds for Windows (`cargo xwin build --target x86_64-pc-windows-msvc`) but has not been run
 there.
+
+## rule-audit
+
+Which rules by hash (`crates/larp-shader/src/emit/by_hash/`, `emit/sites/table.rs`, and
+`UINT_BUFFER` in `emit/by_hash.rs`) and which replacement shaders (`shaders/replace/`) does the
+title no longer need? `rule-audit` (`src/bin/rule-audit.rs`, same crate) answers for one revision:
+
+```sh
+# From a larp checkout:
+cargo run --release --manifest-path tools/translate-ab/Cargo.toml --bin rule-audit -- \
+    --rev main --out /tmp/rule-audit /path/to/shaders.rpf
+```
+
+It writes `<out>.md` (the report), `<out>.tsv` (one row per rule and per replacement: rule, kind,
+key, in archive nvidia/amd, changed / failures gained, verdict, evidence) and `<out>-checks.md`
+(the in-game checks). A rule is a table's entries for one key (a `CODE` program's stretches are
+one rule). Verdicts:
+
+- DEAD: no program of the shader files scanned has its key (container hash, `~code` hash, or the
+  length and FNV-1a of the GFX10 code). Only as true as the files scanned: the report names them.
+- REDUNDANT: deleting it changes no program's DXIL (size and BLAKE3) or failure, on any host.
+- NEEDED-TO-TRANSLATE: deleting it makes a program fail on some host (the reason is given).
+- ACTIVE: deleting it changes what a program emits, which still translates: a check in game, by
+  the table's purpose (look, enabling, perf, needs device). A rule whose program translates only
+  without it is ACTIVE too.
+- KEEP: a `SITES` entry that is present (the ray-tracing feature; never deleted).
+
+Replacements are judged by the revision's own pass (`translate-native` never replaces): DEAD (no
+program has the hash and stage), NEEDED-TO-TRANSLATE (the original fails on a host), BLOCKED (it
+traces rays, `.views`, and `SITES` has no entry for it) or TRANSLATES (a candidate for an in-game
+A/B with the original).
+
+How: it builds the revision in a worktree of its own with this directory of `--tool-rev`
+(default `HEAD`) in place of the revision's (so `translate-native` prints the `code` and `rules`
+lines it needs), translates every program once per host, and checks its inventory of the tables
+against what `larp_shader::emit::rules_for` says applies to each container. Then it deletes rules
+from the tables and builds again: every rule is looked up by its program's own key, so a rule
+changes its own programs and no other (larp's shader cache relies on the same), and one build
+can delete many rules at once as long as no program has two of them deleted: the rules are
+spread over the fewest such variants (a program with three rules needs three). Each variant is
+translated only on the containers its deleted rules match, and a program there that no deleted
+rule matches must come out as it did; when one does not, or the inventory and `rules_for`
+disagree, the report says so under Warnings and the exit status is 2.
+
+Deleting a rule is a text edit of the table's file: each file is one `&[...]` list (in
+`code.rs`, the last list of a block that declares constants first), and an entry is the text
+between two commas of that list: a hex literal (the lists), a tuple (`WHOLE`, `OWN_BARRIERS`,
+`TABLE`) or a struct (`CODE`, `SITES`); its text and its comma are cut, comments stay.
+`UINT_BUFFER` is the `matches!(h, ...)` pattern in `by_hash.rs`, rewritten without the hash
+(`false` when none is left). Constants only deleted entries used (`DEFRAG_SCAN`,
+`POPS_NOTHING_TO_WAIT_FOR`) become unused: a warning, not an error. `SITES` entries are not
+deleted (`sites_before` numbers sites by their place in the table).
+
+Executables and passes are kept in `--cache` (default: the translate-ab cache folder) by the
+same keys as translate-ab's, the edited tables included, so a second audit of the same revision
+runs nothing.
+
+Not covered: what the hash tables of `larp-gpu` do at run time (`indirect.rs`, `draw.rs`,
+`dof.rs`, ...), validation and pipelines (`translate-native` emits DXIL only), and whether a
+program absent from these files is in another build of the title.

@@ -18,6 +18,11 @@ path = "src/main.rs"
 name = "translate-native"
 path = "src/bin/translate-native.rs"
 
+# Which rules by hash and replacement shaders the title's programs no longer need.
+[[bin]]
+name = "rule-audit"
+path = "src/bin/rule-audit.rs"
+
 [dependencies]
 larp-shader = { path = "../../crates/larp-shader" }
 larp-game = { path = "../../crates/larp-game" }

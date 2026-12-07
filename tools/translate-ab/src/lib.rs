@@ -2,6 +2,7 @@
 //! `translate-native` on revisions of larp, reading what it lists, and keeping its passes.
 //! See tools/translate-ab/README.md.
 
+pub mod audit;
 pub mod cache;
 pub mod command;
 pub mod key;
