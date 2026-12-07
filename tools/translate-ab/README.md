@@ -79,10 +79,14 @@ Why not `larp.exe` itself: under Wine its allocations serialize on the process h
 used about 6 of 32 cores and took 821 s; natively 135 s). Timings from `translate-native` are
 Linux's or Windows' own, not the game's.
 
-Of containers with the same DXIL code, `translate-native` translates the one with the smallest
-hash and lists the others as duplicates, so a pass is the same in every run. To check that after
-changing it, compare one executable with itself (an A/A run): the report must say "0 of ...
-programs emitted by both changed" and no failures gained or lost.
+`translate-native` translates every container and lists only byte-identical copies as
+duplicates; a program is known by its container's hash, its code's hash and its stage. `larp
+translate` translates one container per DXIL code, but most rules are keyed by the whole
+container, so two containers with the same code can emit differently and both are compared. In
+the title's shader file every container that shares its code with another is a byte-identical
+copy (614 of 26,503), so this costs nothing there. To check that a pass is the same in every run
+after changing `translate-native`, compare one executable with itself (an A/A run): the report
+must say "0 of ... programs emitted by both changed" and no failures gained or lost.
 
 ```sh
 cargo build --release --manifest-path tools/translate-ab/Cargo.toml --bin translate-native

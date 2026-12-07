@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 
-/// A program's name for comparing runs: the hash of its code and its stage
-/// (`~<code hash> <stage>` in the line's label; `Ps.0`, `Ps.1` where the code has several
-/// programs of one stage). Containers whose code is the same are translated
-/// once, from the one with the smallest hash: the same one in every run.
+/// A program's name for comparing runs: the hash of its container, of its code, and its stage
+/// (`#<container> ~<code> <stage>` in the line's label; `Ps.0`, `Ps.1` where the code has
+/// several programs of one stage). Containers that share their code are told apart: rules keyed
+/// by the container can make them emit differently.
 pub type Key = String;
 
 /// A program's times in one run, in microseconds.
@@ -46,15 +46,11 @@ pub struct Listing {
     pub counts: Option<Counts>,
 }
 
-/// A line's program: the label from its `~<code hash>` on (`~<hash> <stage>`), or from the
-/// container's `#<hash>` for a program that never got as far as a code hash.
+/// A line's program: the label from its container's `#<hash>` on (`#<hash> ~<code> <stage>`, or
+/// `#<hash>` alone for a program that never got as far as a code hash).
 pub fn program_key(label: &str) -> Key {
     let tokens: Vec<&str> = label.split_whitespace().collect();
-    let start = tokens
-        .iter()
-        .rposition(|t| t.starts_with('~'))
-        .or_else(|| tokens.iter().rposition(|t| t.starts_with('#')))
-        .unwrap_or(0);
+    let start = tokens.iter().rposition(|t| t.starts_with('#')).unwrap_or(0);
     tokens[start..].join(" ")
 }
 
@@ -178,17 +174,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keys_start_at_the_code_hash() {
+    fn keys_start_at_the_container_hash() {
         assert_eq!(
             program_key(
                 "D:\\a b\\shaders.rpf@0x10 water:CS #00112233aabbccdd ~deadbeefdeadbeef Cs"
             ),
-            "~deadbeefdeadbeef Cs"
+            "#00112233aabbccdd ~deadbeefdeadbeef Cs"
         );
-        // The path and the container do not matter: the same code on another machine.
+        // The path, offset and record name do not matter: the same container on another machine.
+        assert_eq!(
+            program_key("/x/s.rpf@0x99 other #00112233aabbccdd ~deadbeefdeadbeef Cs"),
+            "#00112233aabbccdd ~deadbeefdeadbeef Cs"
+        );
+        // Another container with the same code is another program.
         assert_eq!(
             program_key("/x/s.rpf@0x99 other #ffffffffffffffff ~deadbeefdeadbeef Cs"),
-            "~deadbeefdeadbeef Cs"
+            "#ffffffffffffffff ~deadbeefdeadbeef Cs"
         );
         // A stage that did not get as far as its code hash: the container.
         assert_eq!(
@@ -235,8 +236,8 @@ shaders.rpf@0x10 water:CS #00112233aabbccdd ~deadbeefdeadbeef Cs  dxil 3 B 6437b
        1  emit: a lane mask read as data  (e.g. shaders.rpf@0x20 ...)
 ";
 
-    const WATER: &str = "~deadbeefdeadbeef Cs";
-    const PS: &str = "~cafebabecafebabe Ps";
+    const WATER: &str = "#00112233aabbccdd ~deadbeefdeadbeef Cs";
+    const PS: &str = "#1111111111111111 ~cafebabecafebabe Ps";
 
     #[test]
     fn parses_the_time_line_larp_prints() {
@@ -306,7 +307,7 @@ shaders.rpf@0x10 water:CS #00112233aabbccdd ~deadbeefdeadbeef Cs  dxil 3 B 6437b
             dxil_line(label, b"abc"),
         );
         let l = parse_listing(&text);
-        let key = "~deadbeefdeadbeef Ps.1";
+        let key = "#00112233aabbccdd ~deadbeefdeadbeef Ps.1";
         assert_eq!(
             l.times[key],
             Times {

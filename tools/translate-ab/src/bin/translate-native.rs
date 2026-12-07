@@ -4,12 +4,18 @@
 //! `time` line and, when it emitted, a `dxil` line with the hash of what it emitted, the reasons
 //! programs stopped, and the `programs` summary. It does not replace shaders, validate, or
 //! create host pipelines, and it translates as `larp translate` does with
-//! `LARP_SHADER_REPLACE=0`. Keep it in step with `apps/larp/src/translate.rs`.
+//! `LARP_SHADER_REPLACE=0`, except that it translates every container where larp translates one
+//! of those with the same DXIL code (see `winners`). Keep it in step with
+//! `apps/larp/src/translate.rs`.
 
 #[path = "../lines.rs"]
 mod lines;
 
-use std::collections::{HashMap, HashSet};
+#[cfg(test)]
+#[path = "../listing.rs"]
+mod listing;
+
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -170,7 +176,7 @@ fn main() {
     for root in &paths {
         files(root, &mut all);
     }
-    // Which of the containers with the same code is translated, decided before any is.
+    // Which of the containers with the same bytes is translated, decided before any is.
     let mut idents = Vec::new();
     let mut counts = Vec::new();
     for file in &all {
@@ -225,24 +231,11 @@ fn fatal(message: &str) -> ! {
     std::process::exit(2)
 }
 
-/// What a container is known by before it is translated: the hash of the whole container, and
-/// of its DXIL code when it has some.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Ident {
-    container: [u8; 32],
-    code: Option<[u8; 32]>,
-}
+/// What a container is known by before it is translated: the hash of its bytes.
+type Ident = [u8; 32];
 
 fn ident(source: &Source) -> Option<Ident> {
-    let bytes = source.bytes()?;
-    let code = Container::parse(&bytes).ok().and_then(|c| {
-        c.part(FourCC::DXIL)
-            .map(|p| *blake3::hash(p.data).as_bytes())
-    });
-    Some(Ident {
-        container: *blake3::hash(&bytes).as_bytes(),
-        code,
-    })
+    Some(*blake3::hash(&source.bytes()?).as_bytes())
 }
 
 /// `f` of each item, in their order, on `threads` threads.
@@ -271,36 +264,16 @@ fn in_parallel<T: Sync, R: Send>(
     done.into_iter().map(|(_, r)| r).collect()
 }
 
-/// Whether each container is translated. Of those whose DXIL code is the same, one is (the rest
-/// are listed as duplicates); what it emits depends on the whole container, so the one is the
-/// container with the smallest hash, whichever thread gets to it first. Containers without code,
-/// or unreadable, are all translated (to say why they fail).
+/// Whether each container is translated. Of containers with the same bytes, the first is (the
+/// rest are listed as duplicates): what a container emits depends on its bytes alone. Containers
+/// that only share their DXIL code are each translated, unlike in `larp translate`: most rules
+/// are keyed by the whole container, so twins can emit differently. Unreadable containers are
+/// all translated (to say why they fail).
 fn winners(idents: &[Option<Ident>]) -> Vec<bool> {
-    // Per code, the index of the smallest container (the first of equal ones).
-    let mut best: HashMap<[u8; 32], usize> = HashMap::new();
-    for (i, id) in idents.iter().enumerate() {
-        let Some(Ident {
-            container,
-            code: Some(code),
-        }) = *id
-        else {
-            continue;
-        };
-        best.entry(code)
-            .and_modify(|b| {
-                if idents[*b].is_some_and(|w| container < w.container) {
-                    *b = i;
-                }
-            })
-            .or_insert(i);
-    }
+    let mut seen = HashSet::new();
     idents
         .iter()
-        .enumerate()
-        .map(|(i, id)| match id.and_then(|id| id.code) {
-            Some(code) => best[&code] == i,
-            None => true,
-        })
+        .map(|id| id.is_none_or(|id| seen.insert(id)))
         .collect()
 }
 
@@ -321,6 +294,11 @@ fn translate(
     }
     let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;
+    if !keep {
+        t.duplicates += 1;
+        t.lines.push(format!("{}  duplicate", example()));
+        return;
+    }
     let Ok(container) = Container::parse(&bytes) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
@@ -330,11 +308,6 @@ fn translate(
     let code = blake3::hash(dxil);
     let code16 = code.to_hex()[..16].to_owned();
     let example = || format!("{} ~{code16}", example());
-    if !keep {
-        t.duplicates += 1;
-        t.lines.push(format!("{}  duplicate", example()));
-        return;
-    }
     let programs = match native_programs(dxil) {
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
@@ -471,27 +444,43 @@ fn translate_program(
 mod tests {
     use super::*;
 
-    fn id(container: u8, code: u8) -> Option<Ident> {
-        Some(Ident {
-            container: [container; 32],
-            code: Some([code; 32]),
-        })
+    #[test]
+    fn of_containers_with_the_same_bytes_the_first_is_translated() {
+        let idents = [Some([9; 32]), Some([4; 32]), Some([9; 32]), None, None];
+        assert_eq!(winners(&idents), [true, true, false, true, true]);
     }
 
+    /// Containers 3 and 9 hold the same code; a rule keyed by container 9, the larger of the two
+    /// hashes, changes what 9 emits in head. The pass of each side lists what the
+    /// containers it translates emit (here: 10 bytes, 11 for a container a rule applies to), and
+    /// the comparison must see the change.
     #[test]
-    fn of_containers_with_the_same_code_the_smallest_is_translated() {
-        // Code 7 in containers 9, 3 and 5: container 3 is translated, wherever it is.
-        let idents = [id(9, 7), id(4, 8), id(3, 7), None, id(5, 7)];
-        assert_eq!(winners(&idents), [false, true, true, true, false]);
-        let mut reversed = idents;
-        reversed.reverse();
-        assert_eq!(winners(&reversed), [false, true, true, true, false]);
-        // A container without code is translated, to say why it fails.
-        let no_code = Some(Ident {
-            container: [1; 32],
-            code: None,
-        });
-        assert_eq!(winners(&[no_code, no_code]), [true, true]);
+    fn a_rule_on_the_larger_of_two_twins_is_a_change() {
+        let idents = [Some([9; 32]), Some([3; 32])];
+        let pass = |rule_on: Option<u8>| {
+            let keep = winners(&idents);
+            let mut lines = Vec::new();
+            for (i, c) in [9u8, 3].into_iter().enumerate().filter(|(i, _)| keep[*i]) {
+                let hash = u64::from_ne_bytes([c; 8]);
+                let label = format!("s.rpf@{i:#x} #{hash:016x} ~0707070707070707 Ps");
+                let size = if rule_on == Some(c) { 11 } else { 10 };
+                lines.push(dxil_line(&label, &vec![0; size]));
+            }
+            listing::parse_listing(&lines.join("\n"))
+        };
+        let (base, head) = (pass(None), pass(Some(9)));
+        let changed = base
+            .outputs
+            .iter()
+            .filter(|(k, b)| head.outputs.get(*k).is_some_and(|h| h != *b))
+            .count();
+        assert_eq!(
+            changed, 1,
+            "base {:?}\nhead {:?}",
+            base.outputs, head.outputs
+        );
+        // Both twins are compared, each by its own name.
+        assert_eq!(base.outputs.len(), 2);
     }
 
     #[test]
