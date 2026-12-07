@@ -679,6 +679,71 @@ const MB_MIDDLE: u32 = 1 << 2;
 const MB_X1: u32 = 1 << 3;
 const MB_X2: u32 = 1 << 4;
 
+/// When each mouse button (left, right, middle, X1, X2: the `MB_` bits in
+/// order) last went down by its window message (µs, `super::now`).
+static BUTTON_DOWN_AT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// A button held by its window message longer than this is checked against
+/// the mouse itself ([`release_buttons_let_go`]).
+const BUTTON_STUCK_US: u64 = 150_000;
+
+/// Notes `bit` down from its window message.
+fn button_down(bit: u32) {
+    BUTTON_DOWN_AT[bit.trailing_zeros() as usize].store(super::now(), Ordering::Relaxed);
+    mouse_down(bit);
+}
+
+/// The buttons of `held` to let go at `now` (µs): those down by their
+/// window message (`down_at`, per `MB_` bit in order) longer than
+/// [`BUTTON_STUCK_US`] that the mouse itself has up (`physically_down`).
+fn buttons_let_go(held: u32, now: u64, down_at: &[u64; 5], physically_down: impl Fn(u32) -> bool) -> u32 {
+    [MB_LEFT, MB_RIGHT, MB_MIDDLE, MB_X1, MB_X2]
+        .into_iter()
+        .filter(|&bit| {
+            held & bit != 0
+                && now.saturating_sub(down_at[bit.trailing_zeros() as usize]) > BUTTON_STUCK_US
+                && !physically_down(bit)
+        })
+        .fold(0, |out, bit| out | bit)
+}
+
+/// Lets go of the buttons held by their window messages that the mouse
+/// itself has up. A button's up message goes to the window under the
+/// cursor: when it came while the cursor was outside the title's window
+/// (focus taken for a moment, the confinement lost), the title's window
+/// never saw it and the button stayed held, a left or right click stuck on
+/// until it was pressed again. Only after [`BUTTON_STUCK_US`], so a click
+/// whose up message has not come yet still reaches the title.
+#[cfg(windows)]
+fn release_buttons_let_go() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    let held = MOUSE_BUTTONS.load(Ordering::Relaxed) & HELD;
+    if held == 0 {
+        return;
+    }
+    let down_at = std::array::from_fn(|i| BUTTON_DOWN_AT[i].load(Ordering::Relaxed));
+    // `GetAsyncKeyState` reads the physical buttons; the window messages
+    // are the logical ones, left and right swapped by that setting.
+    // SAFETY: plain queries without arguments to check.
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    let vk = |bit: u32| -> i32 {
+        match bit {
+            MB_LEFT if swapped => 0x02,
+            MB_LEFT => 0x01,
+            MB_RIGHT if swapped => 0x01,
+            MB_RIGHT => 0x02,
+            MB_MIDDLE => 0x04,
+            MB_X1 => 0x05,
+            _ => 0x06,
+        }
+    };
+    // SAFETY: a plain query of a virtual key's state.
+    let gone = buttons_let_go(held, super::now(), &down_at, |bit| unsafe { GetAsyncKeyState(vk(bit)) } < 0);
+    if gone != 0 {
+        MOUSE_BUTTONS.fetch_and(!gone, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Bindings {
     // Map of virtual key code -> button bit
@@ -3262,7 +3327,7 @@ pub fn handle_window_message(
                 }
                 return false;
             }
-            mouse_down(MB_LEFT);
+            button_down(MB_LEFT);
             false
         }
         wm::WM_LBUTTONUP => {
@@ -3273,7 +3338,7 @@ pub fn handle_window_message(
         }
         wm::WM_RBUTTONDOWN => {
             if owns_capture(target) {
-                mouse_down(MB_RIGHT);
+                button_down(MB_RIGHT);
             }
             false
         }
@@ -3289,7 +3354,7 @@ pub fn handle_window_message(
                 return true;
             }
             if owns_capture(target) {
-                mouse_down(MB_MIDDLE);
+                button_down(MB_MIDDLE);
             }
             false
         }
@@ -3313,9 +3378,9 @@ pub fn handle_window_message(
             if owns_capture(target) {
                 note_kbm_activity();
                 if hi == 1 {
-                    mouse_down(MB_X1);
+                    button_down(MB_X1);
                 } else if hi == 2 {
-                    mouse_down(MB_X2);
+                    button_down(MB_X2);
                 }
             }
             false
@@ -3986,6 +4051,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
+    #[cfg(windows)]
+    if captured {
+        release_buttons_let_go();
+    }
     let mb = polled_mouse_buttons(captured);
 
     // Where the player sits, read only when a seat feature is on.
@@ -4192,6 +4261,25 @@ mod tests {
         assert_eq!(client_centre(0, 0, 3440, 1440), Some((1720, 720)));
         assert_eq!(client_centre(0, 0, 0, 0), None);
         assert_eq!(client_centre(10, 10, 10, 500), None);
+    }
+
+    #[test]
+    fn a_button_held_past_the_wait_and_up_on_the_mouse_is_let_go() {
+        let down_at = [1_000, 1_000, 1_000, 0, 0];
+        let later = 1_000 + BUTTON_STUCK_US + 1;
+        // Up on the mouse: let go.
+        assert_eq!(buttons_let_go(MB_LEFT | MB_RIGHT, later, &down_at, |_| false), MB_LEFT | MB_RIGHT);
+        // Still down on the mouse (a drag, a held aim): kept.
+        assert_eq!(buttons_let_go(MB_LEFT | MB_RIGHT, later, &down_at, |b| b == MB_RIGHT), MB_LEFT);
+        // Not held by a message: nothing to let go.
+        assert_eq!(buttons_let_go(0, later, &down_at, |_| false), 0);
+    }
+
+    #[test]
+    fn a_click_whose_up_message_has_not_come_yet_is_kept() {
+        let down_at = [1_000, 0, 0, 0, 0];
+        assert_eq!(buttons_let_go(MB_LEFT, 1_000 + BUTTON_STUCK_US, &down_at, |_| false), 0);
+        assert_eq!(buttons_let_go(MB_LEFT, 1_000 + 10_000, &down_at, |_| false), 0);
     }
 
     fn ks(vk: u8) -> KeyState {
