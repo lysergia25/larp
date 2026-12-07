@@ -172,21 +172,23 @@ fn main() {
     }
     // Which of the containers with the same code is translated, decided before any is.
     let mut idents = Vec::new();
+    let mut counts = Vec::new();
     for file in &all {
-        let Ok(data) = std::fs::read(file) else {
-            continue;
-        };
-        idents.extend(in_parallel(threads, &sources(&data), |job| ident(job)));
+        let data = std::fs::read(file).unwrap_or_default();
+        let jobs = sources(&data);
+        counts.push(jobs.len());
+        idents.extend(in_parallel(threads, &jobs, ident));
     }
     let keep = winners(&idents);
     let mut first = 0;
-    for file in &all {
-        let Ok(data) = std::fs::read(file) else {
-            continue;
-        };
+    for (file, count) in all.iter().zip(counts) {
+        let data = std::fs::read(file).unwrap_or_default();
         let jobs = sources(&data);
-        let keep = &keep[first..first + jobs.len()];
-        first += jobs.len();
+        if jobs.len() != count {
+            fatal(&format!("{} changed while it was read", file.display()));
+        }
+        let keep = &keep[first..first + count];
+        first += count;
         let next = AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..threads.min(jobs.len()) {
