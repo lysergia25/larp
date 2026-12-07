@@ -36,15 +36,24 @@ each (the dependencies are built once). `--time` adds `--runs` x 2 translations 
 programs and 20 sampled ones, which is minutes, not hours.
 
 Passes are kept on disk (`--cache <dir>`, default `translate-ab` in your cache folder, `--no-cache`
-to skip) by the key larp's own shader cache goes by: the translator's sources (`larp_shader::sources()`),
-`shader_cache.rs`, the version, and the rules by hash, read from the revision's files with
-`git show`, plus the host, `--jobs`, the `LARP_*` and `RUSTFLAGS` variables, the shader file's size
-and modification time, and the digest of `translate-native`'s source. So:
+to skip) by two keys read from the revision's files with git, without building it:
 
-- two revisions with the same key (a docs, app or test-only change) are reported "translation
-  unchanged (same shader key ...)" in a fraction of a second, with nothing built or run;
-- a revision that translates as one you already ran is not translated or built again (the
-  second PR against the same `main` costs one pass).
+- the key larp's own shader cache goes by: the translator's sources (`larp_shader::sources()`),
+  `shader_cache.rs`, the version, and the rules by hash;
+- the build key: git's ids of what `translate-native` is built from besides those (`larp-game`,
+  which finds and unpacks the containers, `larp-core`, `larp-formats`, `larp-tracy`,
+  `crates/larp-shader/Cargo.toml`, this directory with its `Cargo.lock`, `rust-toolchain.toml`
+  and the root `Cargo.toml`);
+
+plus the host, `--jobs`, the `LARP_*` and `RUSTFLAGS` variables, and the shader file's size and
+modification time. So:
+
+- two revisions with both keys equal (a docs, app or test-only change outside those crates) are
+  reported "translation unchanged (same shader key ..., same build inputs)" in a fraction of a
+  second, with nothing built or run; when only the build key differs (a `larp-game` change, say)
+  both sides are built and run;
+- a revision that translates and builds as one you already ran is not translated or built again
+  (the second PR against the same `main` costs one pass).
 
 Times in a cached pass are those of the run that made it.
 

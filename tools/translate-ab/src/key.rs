@@ -8,6 +8,10 @@
 //! program by the rules that apply to it. A pass lists every program, so its key takes them all.
 //! Two revisions with this key equal translate every program the same way, by larp's contract
 //! with its own cache.
+//!
+//! `translate-native` also links crates outside the translator (`larp-game` finds and unpacks the
+//! containers): `build_key` covers what it is built from, and two revisions are only taken as the
+//! same when both keys are equal.
 
 use std::collections::BTreeSet;
 
@@ -22,6 +26,9 @@ pub trait Tree {
     fn read(&self, path: &str) -> Option<Vec<u8>>;
     /// Every file under `dir`, by path from the root.
     fn list(&self, dir: &str) -> Vec<String>;
+    /// What tells the file or folder at `path` apart from other contents of it (git's object
+    /// id); `None` when the revision has nothing there.
+    fn id(&self, path: &str) -> Option<String>;
 }
 
 /// The files `larp_shader::sources()` includes, from the text of `lib.rs`: the paths of the
@@ -121,24 +128,60 @@ fn normalize(path: &str) -> String {
 
 const ENGINE_SOURCE: &str = "tools/translate-ab/src/bin/translate-native.rs";
 
-/// The revision's `translate-native` source, which a pass is made with; `None` without it.
+/// What `translate-native` is built from besides the translator's sources, which
+/// `translation_key` covers: the crates it links (SGD5 unpacking and finding containers are
+/// `larp-game`'s), its own workspace with its lock file, the toolchain and the root manifest the
+/// crates inherit from.
+pub const BUILD_INPUTS: [&str; 8] = [
+    "crates/larp-game",
+    "crates/larp-core",
+    "crates/larp-formats",
+    "crates/larp-tracy",
+    "crates/larp-shader/Cargo.toml",
+    "tools/translate-ab",
+    "rust-toolchain.toml",
+    "Cargo.toml",
+];
+
+/// The key of what the revision's `translate-native` is built from, by `BUILD_INPUTS`.
+pub fn build_key(tree: &dyn Tree) -> String {
+    let mut digest = Digest::new();
+    for path in BUILD_INPUTS {
+        digest.piece(path.as_bytes());
+        digest.piece(tree.id(path).unwrap_or_default().as_bytes());
+    }
+    digest.hex()
+}
+
+/// What a pass is made with: the revision's `translate-native` source and `build_key`; `None`
+/// without the source.
 pub fn engine_digest(tree: &dyn Tree) -> Option<String> {
     let mut digest = Digest::new();
     digest.piece(&tree.read(ENGINE_SOURCE)?);
+    digest.piece(build_key(tree).as_bytes());
     Some(digest.hex())
+}
+
+/// What decides a revision's passes before they run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Keys {
+    /// `translation_key`, or the commit where there is none (`key_or_commit`).
+    pub translation: String,
+    /// `build_key`.
+    pub build: String,
 }
 
 /// What two revisions' keys say about running.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
-    /// The same key: nothing to build or translate.
+    /// The same translation key and the same build: nothing to build or translate.
     Unchanged(String),
     Compare,
 }
 
-pub fn decide(base: &str, head: &str) -> Decision {
+pub fn decide(base: &Keys, head: &Keys) -> Decision {
     if base == head {
-        Decision::Unchanged(base.to_owned())
+        Decision::Unchanged(base.translation.clone())
     } else {
         Decision::Compare
     }
@@ -167,6 +210,18 @@ mod tests {
                 .filter(|k| k.starts_with(&format!("{dir}/")))
                 .cloned()
                 .collect()
+        }
+        fn id(&self, path: &str) -> Option<String> {
+            let mut digest = Digest::new();
+            let mut any = false;
+            for (p, bytes) in &self.0 {
+                if p == path || p.starts_with(&format!("{path}/")) {
+                    digest.piece(p.as_bytes());
+                    digest.piece(bytes);
+                    any = true;
+                }
+            }
+            any.then(|| digest.hex())
         }
     }
 
@@ -335,20 +390,83 @@ mod tests {
         assert_eq!(engine_digest(&tree()), None);
     }
 
+    fn keys(tree: &Fake) -> Keys {
+        Keys {
+            translation: translation_key(tree).unwrap(),
+            build: build_key(tree),
+        }
+    }
+
     #[test]
     fn equal_keys_mean_nothing_to_run() {
-        let k = translation_key(&tree()).unwrap();
-        assert_eq!(decide(&k, &k), Decision::Unchanged(k.clone()));
-        let other = translation_key(&tree().with("crates/larp-shader/src/ir.rs", "x")).unwrap();
+        let k = keys(&tree());
+        assert_eq!(decide(&k, &k), Decision::Unchanged(k.translation.clone()));
+        let other = keys(&tree().with("crates/larp-shader/src/ir.rs", "x"));
         assert_eq!(decide(&k, &other), Decision::Compare);
         // Revisions without a key are told apart by their commits.
+        let commit = |c: &str| Keys {
+            translation: key_or_commit(None, c),
+            build: k.build.clone(),
+        };
+        assert_eq!(decide(&commit("a1"), &commit("b2")), Decision::Compare);
         assert_eq!(
-            decide(&key_or_commit(None, "a1"), &key_or_commit(None, "b2")),
-            Decision::Compare
-        );
-        assert_eq!(
-            decide(&key_or_commit(None, "a1"), &key_or_commit(None, "a1")),
+            decide(&commit("a1"), &commit("a1")),
             Decision::Unchanged("commit a1".into())
         );
+    }
+
+    /// Files of what `translate-native` links and is built with, outside the translator.
+    const BUILT_FROM: [(&str, &str); 9] = [
+        ("crates/larp-game/src/sgd5.rs", "unpacking"),
+        ("crates/larp-core/src/lib.rs", "core"),
+        ("crates/larp-formats/src/lib.rs", "formats"),
+        ("crates/larp-tracy/src/lib.rs", "tracy"),
+        ("crates/larp-shader/Cargo.toml", "[package]"),
+        ("tools/translate-ab/Cargo.lock", "lock"),
+        (
+            "tools/translate-ab/src/bin/translate-native.rs",
+            "fn main() {}",
+        ),
+        ("rust-toolchain.toml", "[toolchain]"),
+        ("Cargo.toml", "[workspace.package]\nversion = \"0.1.0\"\n"),
+    ];
+
+    fn built() -> Fake {
+        BUILT_FROM
+            .iter()
+            .fold(tree(), |t, (p, text)| t.with(p, text))
+    }
+
+    #[test]
+    fn a_change_to_what_translate_native_is_built_from_changes_the_build_key() {
+        let base = build_key(&built());
+        let engine = engine_digest(&built()).unwrap();
+        for (path, _) in BUILT_FROM {
+            let changed = built().with(path, "changed");
+            assert_ne!(build_key(&changed), base, "{path}");
+            assert_ne!(engine_digest(&changed).unwrap(), engine, "{path}");
+        }
+        // A new file in a crate it links: another build.
+        assert_ne!(
+            build_key(&built().with("crates/larp-game/src/new.rs", "new")),
+            base
+        );
+        // The app, the docs and the GPU crate are not built into it (positive control above).
+        let outside = built()
+            .with("apps/larp/src/main.rs", "changed")
+            .with("docs/a.md", "changed")
+            .with("crates/larp-gpu/src/lib.rs", "gpu");
+        assert_eq!(build_key(&outside), base);
+        assert_eq!(engine_digest(&outside).unwrap(), engine);
+    }
+
+    #[test]
+    fn the_same_translation_built_from_other_crates_is_compared() {
+        // A change to `larp-game` alone (how containers are found and unpacked): the translation
+        // key is the same, and both sides still run.
+        let base = keys(&built());
+        let head = keys(&built().with("crates/larp-game/src/sgd5.rs", "changed"));
+        assert_eq!(base.translation, head.translation);
+        assert_eq!(decide(&base, &head), Decision::Compare);
     }
 }

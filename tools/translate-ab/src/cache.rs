@@ -122,7 +122,8 @@ pub struct KeyParts {
     pub env: Vec<(String, String)>,
     pub inputs: Vec<InputFile>,
     pub jobs: Option<usize>,
-    /// A digest of the `translate-native` source that made the pass: its lines are its.
+    /// `key::engine_digest`: the `translate-native` source that made the pass (its lines are
+    /// its) and what it was built from (`key::build_key`).
     pub engine: String,
 }
 

@@ -460,6 +460,23 @@ impl Tree for GitTree<'_> {
             _ => Vec::new(),
         }
     }
+
+    fn id(&self, path: &str) -> Option<String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(self.repo)
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{}:{path}", self.rev),
+            ])
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
 }
 
 /// The executables of the two revisions: given, kept from an earlier run (by what the revision
@@ -529,24 +546,30 @@ pub fn run(o: &Options) -> Result<i32, Failure> {
         resolve("base", &o.base, &repo)?,
         resolve("head", &o.head, &repo)?,
     );
-    // What each revision translates by, from its files: no build needed to know it.
+    // What each revision translates by and is built from, from its files: no build needed to
+    // know it.
     let keys = [&base_rev, &head_rev].map(|r| {
         let tree = GitTree {
             repo: &repo,
             rev: &r.hash,
         };
-        key::key_or_commit(key::translation_key(&tree), &r.hash)
+        key::Keys {
+            translation: key::key_or_commit(key::translation_key(&tree), &r.hash),
+            build: key::build_key(&tree),
+        }
     });
     if o.base_exe.is_none()
         && o.head_exe.is_none()
         && let Decision::Unchanged(k) = key::decide(&keys[0], &keys[1])
     {
         println!(
-            "### translate-ab: `{}` -> `{}`\n\ntranslation unchanged (same shader key {k})",
+            "### translate-ab: `{}` -> `{}`\n\ntranslation unchanged (same shader key {k}, \
+             same build inputs)",
             base_rev.label, head_rev.label
         );
         eprintln!(
-            "translate-ab: translation unchanged (same shader key {k}); nothing built or run"
+            "translate-ab: translation unchanged (same shader key {k}, same build inputs); \
+             nothing built or run"
         );
         return Ok(0);
     }
@@ -572,7 +595,8 @@ pub fn run(o: &Options) -> Result<i32, Failure> {
         o.cache.clone().or_else(default_cache_dir)
     };
     let inputs = input_files(&paths).or_else(|e| fail(format!("shader files: {e}"), ERROR))?;
-    // The translator that makes a pass is the revision's own tools/translate-ab.
+    // The translator that makes a pass is the revision's own tools/translate-ab, built from its
+    // crates.
     let mut engines = Vec::new();
     for (r, given) in [(&base_rev, &o.base_exe), (&head_rev, &o.head_exe)] {
         let digest = key::engine_digest(&GitTree {
@@ -600,7 +624,7 @@ pub fn run(o: &Options) -> Result<i32, Failure> {
         },
         cache_root: cache_root.as_deref(),
         revs: [&base_rev, &head_rev],
-        keys: [&keys[0], &keys[1]],
+        keys: [&keys[0].translation, &keys[1].translation],
         engines: [&engines[0], &engines[1]],
         given: [o.base_exe.as_ref(), o.head_exe.as_ref()],
         built: [None, None],
@@ -627,7 +651,7 @@ pub fn run(o: &Options) -> Result<i32, Failure> {
                         root,
                         "pass",
                         cache::key_text(&KeyParts {
-                            translation: keys[i].clone(),
+                            translation: keys[i].translation.clone(),
                             host: host.name().to_owned(),
                             env: inherited_env(),
                             inputs: inputs.clone(),

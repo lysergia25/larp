@@ -125,8 +125,9 @@ usage: translate-ab --base <rev> --head <rev> [options] <shader file or folder>.
 
 Translates the shader files once with each revision and reports which programs translate to
 different DXIL (how many bytes more or less), and which no longer translate or newly do. Two
-revisions that translate by the same sources and rules (as larp's shader cache keys them) are
-reported unchanged without building or running anything. Run it from a larp checkout; both
+revisions that translate by the same sources and rules (as larp's shader cache keys them) and
+build translate-native from the same crates are reported unchanged without building or running
+anything. Run it from a larp checkout; both
 revisions need tools/translate-ab.
 
   --base <rev>, --head <rev>  git revisions to compare (branches, tags, hashes)
