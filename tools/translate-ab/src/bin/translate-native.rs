@@ -6,11 +6,16 @@
 //! create host pipelines, and it translates as `larp translate` does with
 //! `LARP_SHADER_REPLACE=0`. Keep it in step with `apps/larp/src/translate.rs`.
 
+#[path = "../lines.rs"]
+mod lines;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+use lines::{dxil_line, time_line};
 
 use larp_game::sgd5;
 use larp_shader::{
@@ -367,18 +372,6 @@ fn stage_labels(stages: &[HwStage]) -> Vec<String> {
         .collect()
 }
 
-fn time_line(label: &str, translating: Duration) -> String {
-    format!("{label}  time {} us pipeline 0 us", translating.as_micros())
-}
-
-fn dxil_line(label: &str, dxil: &[u8]) -> String {
-    format!(
-        "{label}  dxil {} B {}",
-        dxil.len(),
-        &blake3::hash(dxil).to_hex()[..16]
-    )
-}
-
 /// Whether the program was emitted; the reasons it was not, and its `dxil` line, go to `t`.
 fn translate_program(
     container: &Container,
@@ -462,25 +455,6 @@ fn translate_program(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The lines `translate-ab` parses; `apps/larp/src/translate.rs` pins the same texts.
-    #[test]
-    fn the_lines_are_those_larp_translate_prints() {
-        assert_eq!(
-            time_line(
-                "shaders.rpf@0x10 a:b #00112233aabbccdd ~deadbeef Cs",
-                Duration::from_micros(1234)
-            ),
-            "shaders.rpf@0x10 a:b #00112233aabbccdd ~deadbeef Cs  time 1234 us pipeline 0 us"
-        );
-        assert_eq!(
-            dxil_line(
-                "shaders.rpf@0x10 a:b #00112233aabbccdd ~deadbeefdeadbeef Cs",
-                b"abc"
-            ),
-            "shaders.rpf@0x10 a:b #00112233aabbccdd ~deadbeefdeadbeef Cs  dxil 3 B 6437b3ac38465133"
-        );
-    }
 
     fn id(container: u8, code: u8) -> Option<Ident> {
         Some(Ident {

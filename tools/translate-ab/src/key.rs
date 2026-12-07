@@ -269,6 +269,15 @@ mod tests {
     }
 
     #[test]
+    fn the_parser_finds_every_file_larp_shader_includes() {
+        let lib = include_str!("../../../crates/larp-shader/src/lib.rs");
+        assert_eq!(
+            included(lib).map(|files| files.len()),
+            Some(larp_shader::sources().len())
+        );
+    }
+
+    #[test]
     fn the_version_is_the_workspace_packages() {
         assert_eq!(
             version("[workspace.dependencies]\nversion = \"9\"\n[workspace.package]\nversion = \"1.2.3\"\n[other]\nversion = \"4\"\n").as_deref(),

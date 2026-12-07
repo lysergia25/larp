@@ -293,6 +293,39 @@ shaders.rpf@0x10 water:CS #00112233aabbccdd ~deadbeefdeadbeef Cs  dxil 3 B 6437b
     }
 
     #[test]
+    fn the_lines_translate_native_prints_read_back() {
+        use crate::lines::{dxil_line, time_line};
+        let label = "/g/shaders.rpf@0x10 water:CS #00112233aabbccdd ~deadbeefdeadbeef Ps.1";
+        let text = format!(
+            "programs     1 translated of 1 (5 IR instructions)
+{}
+{}
+",
+            time_line(label, std::time::Duration::from_micros(1234)),
+            dxil_line(label, b"abc"),
+        );
+        let l = parse_listing(&text);
+        let key = "~deadbeefdeadbeef Ps.1";
+        assert_eq!(
+            l.times[key],
+            Times {
+                translate_us: 1234,
+                pipeline_us: 0
+            }
+        );
+        assert_eq!(
+            l.outputs[key],
+            Output {
+                size: 3,
+                digest: u64::from_str_radix(&blake3::hash(b"abc").to_hex()[..16], 16).unwrap()
+            }
+        );
+        assert_eq!(l.containers[key], "00112233aabbccdd");
+        assert_eq!(l.names[key], "water:CS #00112233aabbccdd Ps.1");
+        assert!(l.reasons.is_empty());
+    }
+
+    #[test]
     fn the_summary_line_counts_programs() {
         assert_eq!(
             parse_listing(LISTING).counts,

@@ -4,6 +4,8 @@
 mod cache;
 mod command;
 mod key;
+#[cfg(test)]
+mod lines;
 mod listing;
 mod plan;
 mod report;
