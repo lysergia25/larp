@@ -149,8 +149,10 @@ revisions need tools/translate-ab.
                               translator's sources (default: the user's cache folder,
                               translate-ab)
   --no-cache                  neither read nor write it
-  --work <dir>                where worktrees and build output go (default: temp dir)
-  --keep                      keep the work directory (reused builds are incremental)
+  --work <dir>                where the run makes a folder of its own for worktrees and build
+                              output, removed at the end (default: temp dir)
+  --keep                      remove nothing; with --work, use <dir> itself, so a later run
+                              with both builds incrementally
   --base-exe <path>, --head-exe <path>  use a built translate-native instead of building the
                               revision (the pass of a given executable is not cached)
 

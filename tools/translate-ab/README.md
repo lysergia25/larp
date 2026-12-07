@@ -104,9 +104,15 @@ cargo run --release --manifest-path tools/translate-ab/Cargo.toml -- --base HEAD
 ```
 
 `--jobs` sets the worker threads of the full passes (default: all cores); `--bench-jobs` those of
-the timed runs (default 4: fewer threads steady the times of single programs). Ctrl-C and `kill`
-end the builds and runs the tool started and remove its worktrees (Unix). A second Ctrl-C, a
-`kill -9`, or any stop on Windows leaves them: delete the work folder and run `git worktree prune`.
+the timed runs (default 4: fewer threads steady the times of single programs).
+
+Each run puts its worktrees, builds and files in a new folder of its own,
+`translate-ab-<pid>-<nanoseconds>` in `--work` (default: the temp folder), which it names on
+start and removes whole at the end; nothing else in `--work` is touched. With `--keep` and
+`--work`, it uses `--work` itself and removes nothing, so the next such run builds incrementally.
+Ctrl-C and `kill` end the builds and runs the tool started and remove its worktrees and folder
+(Unix). A second Ctrl-C, a `kill -9`, or any stop on Windows leaves them: delete the folder it
+named and run `git worktree prune`.
 
 The cache keeps the 20 passes and the 20 executables used last and removes older ones; delete the
 folder to empty it.

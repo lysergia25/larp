@@ -166,15 +166,6 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, Failure> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-/// The files of the work folder the tool makes besides worktrees and the target folders: the
-/// executables it copies out (`base-translate-native`, `head-translate-native.exe`) and the
-/// lists of containers to translate (`only-base-nvidia.txt`).
-fn is_scratch_file(name: &str) -> bool {
-    ["base-", "head-", "only-"]
-        .iter()
-        .any(|p| name.strip_prefix(p).is_some_and(|rest| rest != "wt"))
-}
-
 /// A revision: how the report names it, and its commit.
 struct Revision {
     label: String,
@@ -184,6 +175,7 @@ struct Revision {
 /// Removes what a session made, unless asked to keep it.
 struct Cleanup {
     repo: PathBuf,
+    /// The session's own folder (`work_dir`): removed whole.
     work: PathBuf,
     worktrees: Vec<PathBuf>,
     keep: bool,
@@ -202,22 +194,33 @@ impl Drop for Cleanup {
                 .arg(wt)
                 .output();
         }
-        for which in ["base", "head"] {
-            let _ = std::fs::remove_dir_all(target_dir(&self.work, which));
-        }
-        for entry in std::fs::read_dir(&self.work)
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let name = entry.file_name();
-            if is_scratch_file(&name.to_string_lossy()) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-        // Only if nothing else is in it.
-        let _ = std::fs::remove_dir(&self.work);
+        let _ = std::fs::remove_dir_all(&self.work);
     }
+}
+
+/// The folder a session puts its worktrees, builds and files in. With `--keep` and `--work`,
+/// the given folder itself, so the next such run builds incrementally (nothing is removed).
+/// Otherwise a new folder of this session's own in it (or in the temp folder), which the
+/// cleanup removes whole: what else is in the work folder is never touched.
+fn work_dir(given: Option<&Path>, keep: bool) -> std::io::Result<PathBuf> {
+    let dir = match given {
+        Some(work) if keep => {
+            std::fs::create_dir_all(work)?;
+            work.to_owned()
+        }
+        _ => {
+            let parent = given.map_or_else(std::env::temp_dir, Path::to_owned);
+            std::fs::create_dir_all(&parent)?;
+            let nanos = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = parent.join(format!("translate-ab-{}-{nanos}", std::process::id()));
+            // Fails if it is there: the folder is this session's alone.
+            std::fs::create_dir(&dir)?;
+            dir
+        }
+    };
+    Ok(dir.canonicalize().unwrap_or(dir))
 }
 
 /// The executable a build leaves in the target folder.
@@ -681,11 +684,9 @@ pub fn run(o: &Options) -> Result<i32, Failure> {
         );
         return Ok(0);
     }
-    let work = o.work.clone().unwrap_or_else(|| {
-        std::env::temp_dir().join(format!("translate-ab-{}", std::process::id()))
-    });
-    std::fs::create_dir_all(&work).or_else(|e| fail(format!("{}: {e}", work.display()), ERROR))?;
-    let work = work.canonicalize().unwrap_or(work);
+    let work = work_dir(o.work.as_deref(), o.keep)
+        .or_else(|e| fail(format!("work folder: {e}"), ERROR))?;
+    eprintln!("translate-ab: working in {}", work.display());
     let mut cleanup = Cleanup {
         repo: repo.clone(),
         work: work.clone(),
@@ -971,43 +972,6 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_removes_both_target_folders() {
-        let work =
-            std::env::temp_dir().join(format!("translate-ab-cleanup-{}", std::process::id()));
-        for which in ["base", "head"] {
-            std::fs::create_dir_all(target_dir(&work, which).join("release")).unwrap();
-        }
-        std::fs::write(work.join("notes.txt"), "mine").unwrap();
-        drop(Cleanup {
-            repo: work.clone(),
-            work: work.clone(),
-            worktrees: Vec::new(),
-            keep: false,
-        });
-        let left: Vec<_> = std::fs::read_dir(&work)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        std::fs::remove_dir_all(&work).unwrap();
-        // What the user put there stays (positive control: the folder is not removed whole).
-        assert_eq!(left, ["notes.txt"]);
-    }
-
-    #[test]
-    fn the_tools_own_files_are_scratch_and_nothing_else() {
-        for name in [
-            "base-translate-native",
-            "head-translate-native.exe",
-            "only-base-nvidia.txt",
-        ] {
-            assert!(is_scratch_file(name), "{name}");
-        }
-        for name in ["base-wt", "head-wt", "target", "notes.txt", "base"] {
-            assert!(!is_scratch_file(name), "{name}");
-        }
-    }
-
-    #[test]
     fn the_key_changes_with_a_files_bytes_alone() {
         let dir = std::env::temp_dir().join(format!("translate-ab-bytes-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1034,5 +998,40 @@ mod tests {
         // Only the bytes differ (positive control: size and time are as they were).
         assert_eq!((meta.len(), meta.modified().unwrap()), (4, mtime));
         assert_ne!(before, after);
+    }
+
+    #[test]
+    fn cleanup_leaves_what_was_in_the_work_folder() {
+        let parent = std::env::temp_dir().join(format!("translate-ab-own-{}", std::process::id()));
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::write(parent.join("base-user.txt"), "mine").unwrap();
+        let dir = work_dir(Some(&parent), false).unwrap();
+        std::fs::write(dir.join("base-translate-native"), "ours").unwrap();
+        std::fs::create_dir_all(target_dir(&dir, "base").join("release")).unwrap();
+        drop(Cleanup {
+            repo: dir.clone(),
+            work: dir.clone(),
+            worktrees: Vec::new(),
+            keep: false,
+        });
+        let user = parent.join("base-user.txt").exists();
+        let ours = dir.join("base-translate-native").exists() || target_dir(&dir, "base").exists();
+        let _ = std::fs::remove_dir_all(&parent);
+        // What this run made is gone (positive control: cleanup ran).
+        assert!(!ours);
+        assert!(user, "the user's base-user.txt was removed");
+    }
+
+    #[test]
+    fn each_session_has_a_folder_of_its_own_unless_kept() {
+        let parent = std::env::temp_dir().join(format!("translate-ab-dirs-{}", std::process::id()));
+        let a = work_dir(Some(&parent), false).unwrap();
+        let b = work_dir(Some(&parent), false).unwrap();
+        let kept = work_dir(Some(&parent), true).unwrap();
+        let parent = parent.canonicalize().unwrap();
+        std::fs::remove_dir_all(&parent).unwrap();
+        assert_ne!(a, b);
+        assert!(a.starts_with(&parent) && a != parent, "{}", a.display());
+        assert_eq!(kept, parent);
     }
 }
