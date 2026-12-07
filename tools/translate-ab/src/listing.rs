@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 /// A program's name for comparing runs: the hash of its code and its stage
-/// (`~<code hash> <stage>` in the line's label). Containers whose code is the same are translated
+/// (`~<code hash> <stage>` in the line's label; `Ps.0`, `Ps.1` where the code has several
+/// programs of one stage). Containers whose code is the same are translated
 /// once, from the one with the smallest hash: the same one in every run.
 pub type Key = String;
 

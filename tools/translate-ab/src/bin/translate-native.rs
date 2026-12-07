@@ -328,12 +328,13 @@ fn translate_programs(
     example: &dyn Fn() -> String,
     t: &mut Tally,
 ) {
-    for p in programs {
+    let stages = stage_labels(&programs.iter().map(|p| p.stage).collect::<Vec<_>>());
+    for (p, stage) in programs.into_iter().zip(stages) {
         let started = Instant::now();
         let mut first = Tally::default();
-        let emitted = translate_program(container, &p, example, &mut first);
+        let emitted = translate_program(container, &p, &stage, example, &mut first);
         let quads = || spill::build(&p).is_ok_and(|q| !structure::live_quad_sources(&q).is_empty());
-        let label = format!("{} {:?}", example(), p.stage);
+        let label = format!("{} {stage}", example());
         if emitted || !quads() {
             t.lines.push(time_line(&label, started.elapsed()));
             t.merge(first);
@@ -341,10 +342,29 @@ fn translate_programs(
         }
         // As `larp translate` does: once more with the killed lanes leaving at the kill.
         let mut again = Tally::default();
-        structure::without_live_quads(|| translate_program(container, &p, example, &mut again));
+        structure::without_live_quads(|| {
+            translate_program(container, &p, &stage, example, &mut again)
+        });
         t.lines.push(time_line(&label, started.elapsed()));
         t.merge(again);
     }
+}
+
+/// How each program of a container is named after its label: its stage, and where a container
+/// has several of one stage, their place among them (`Ps.0`, `Ps.1`), so no two share a name.
+fn stage_labels(stages: &[HwStage]) -> Vec<String> {
+    stages
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let same = |t: &&HwStage| *t == s;
+            if stages.iter().filter(same).count() == 1 {
+                format!("{s:?}")
+            } else {
+                format!("{s:?}.{}", stages[..i].iter().filter(same).count())
+            }
+        })
+        .collect()
 }
 
 fn time_line(label: &str, translating: Duration) -> String {
@@ -363,12 +383,13 @@ fn dxil_line(label: &str, dxil: &[u8]) -> String {
 fn translate_program(
     container: &Container,
     p: &NativeProgram,
+    stage: &str,
     example: &dyn Fn() -> String,
     t: &mut Tally,
 ) -> bool {
     t.programs += 1;
-    let at = |offset: usize| format!("{} {:?} at {offset:#x}", example(), p.stage);
-    let plain = || format!("{} {:?}", example(), p.stage);
+    let at = |offset: usize| format!("{} {stage} at {offset:#x}", example());
+    let plain = || format!("{} {stage}", example());
     let program = match spill::build(p) {
         Ok(program) => program,
         Err(e) => {
@@ -490,6 +511,18 @@ mod tests {
         let got = in_parallel(8, &items, |n| n * 2);
         assert_eq!(got, items.iter().map(|n| n * 2).collect::<Vec<_>>());
         assert!(in_parallel(8, &[] as &[u32], |n| *n).is_empty());
+    }
+
+    #[test]
+    fn programs_of_one_stage_in_a_container_are_told_apart() {
+        use HwStage::{Cs, Ps, Vs};
+        assert_eq!(stage_labels(&[Vs, Ps]), ["Vs", "Ps"]);
+        assert_eq!(
+            stage_labels(&[Ps, Vs, Ps, Ps]),
+            ["Ps.0", "Vs", "Ps.1", "Ps.2"]
+        );
+        assert_eq!(stage_labels(&[Cs]), ["Cs"]);
+        assert!(stage_labels(&[]).is_empty());
     }
 
     #[test]
