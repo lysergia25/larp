@@ -30,11 +30,16 @@ programs moved by themselves: a change within that is not one).
 
 ## Cost
 
-Measured totals of one comparison (`--host nvidia`, the title's shader file, 26,084 programs):
+Measured on the title's shader file (26,084 programs) on a 32-thread desktop, the tool held to
+16 of its threads, otherwise idle at the start:
 
-- cold, both sides built and translated: 8 m 46 s on a loaded 16-core box;
-- cached: 0.3 s;
-- `--time`: not yet measured.
+- a docs-only head (`--host both --time`): 0.5 s, nothing built or run;
+- a head that changes `larp-game` only, so both sides are built and translated, nothing cached
+  (`--host both --time`): 7 min 27 s; of that, each full pass 1 min 37-38 s (four), the timed
+  runs 9 s (nvidia) and 13 s (amd), both builds about 35 s;
+- one executable on both sides (`--base-exe`/`--head-exe`, `--host both`, nothing built):
+  6 min 34 s;
+- cached: 0.3 s.
 
 Each side is one full translation plus a build of `translate-native` in a worktree of the
 revision, into a target folder of its own (`--locked`, so by the revision's own lock file).
