@@ -1685,7 +1685,7 @@ mod seed_tests {
 
             let mut stored = Vec::new();
             visit_shaders(&std::fs::read(&path).unwrap(), |_, body| stored.push(body.to_vec()));
-            assert_eq!(stored, [b.container.clone(), a.container.clone()], "mode={mode}: A written again");
+            assert_eq!(stored, [b.container.to_vec(), a.container.to_vec()], "mode={mode}: A written again");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
