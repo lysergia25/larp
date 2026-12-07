@@ -117,5 +117,8 @@ named and run `git worktree prune`.
 The cache keeps the 20 passes and the 20 executables used last and removes older ones; delete the
 folder to empty it.
 
-It builds for Windows (`cargo xwin build --target x86_64-pc-windows-msvc`) but has not been run
-there.
+It builds for Windows (`cargo xwin build --target x86_64-pc-windows-msvc`), and its tests pass
+under Wine. The Windows `translate-native.exe`, run under Wine from the Linux tool with
+`--base-exe`/`--head-exe`, gives the same A/A result as on Linux. The tool itself has not been run
+on Windows: under Wine it cannot drive a Linux `git`, and it has no Ctrl-C handling there (see
+above).
