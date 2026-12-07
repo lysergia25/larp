@@ -906,7 +906,7 @@ mod tests {
         assert_eq!(
             (got[0].path.as_str(), got[0].digest.as_str()),
             (
-                dir.join("sub/a.bin").to_str().unwrap(),
+                dir.join("sub").join("a.bin").to_str().unwrap(),
                 blake3::hash(&[1, 2]).to_hex().as_str()
             )
         );
