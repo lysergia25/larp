@@ -124,7 +124,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, Failure> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-/// The files of the work folder the tool makes besides worktrees and the target folder: the
+/// The files of the work folder the tool makes besides worktrees and the target folders: the
 /// executables it copies out (`base-larp.exe`, `head-translate-native`) and the lists of
 /// containers to translate (`only-base-nvidia.txt`).
 fn is_scratch_file(name: &str) -> bool {
@@ -160,7 +160,9 @@ impl Drop for Cleanup {
                 .arg(wt)
                 .output();
         }
-        let _ = std::fs::remove_dir_all(self.work.join("target"));
+        for which in ["base", "head"] {
+            let _ = std::fs::remove_dir_all(target_dir(&self.work, which));
+        }
         for entry in std::fs::read_dir(&self.work)
             .into_iter()
             .flatten()
@@ -210,6 +212,22 @@ fn resolve(which: &str, rev: &str, repo: &Path) -> Result<Revision, Failure> {
     Ok(Revision { label, hash })
 }
 
+/// How a revision's `translate-native` is built, from its worktree.
+const BUILD_ARGS: [&str; 7] = [
+    "build",
+    "--release",
+    "--locked",
+    "--bin",
+    "translate-native",
+    "--manifest-path",
+    "tools/translate-ab/Cargo.toml",
+];
+
+/// The target folder of one side's builds.
+fn target_dir(work: &Path, which: &str) -> PathBuf {
+    work.join(format!("target-{which}"))
+}
+
 /// Everything building needs, shared by the two revisions.
 struct Builder<'a> {
     repo: &'a Path,
@@ -217,8 +235,8 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
-    /// Builds the revision in a worktree of its own, into the one target folder (the
-    /// dependencies are built once), and copies the executable out of it.
+    /// Builds the revision in a worktree of its own, into its side's target folder (with
+    /// `--keep` a later run's build is incremental), and copies the executable out of it.
     fn build(
         &self,
         which: &str,
@@ -227,7 +245,7 @@ impl Builder<'_> {
     ) -> Result<PathBuf, Failure> {
         let work = self.work;
         let worktree = work.join(format!("{which}-wt"));
-        let target_dir = work.join("target");
+        let target_dir = target_dir(work, which);
         eprintln!(
             "translate-ab: building {} in {}",
             rev.label,
@@ -250,14 +268,7 @@ impl Builder<'_> {
         }
         cleanup.worktrees.push(worktree.clone());
         let mut cmd = Command::new("cargo");
-        cmd.args([
-            "build",
-            "--release",
-            "--bin",
-            "translate-native",
-            "--manifest-path",
-            "tools/translate-ab/Cargo.toml",
-        ]);
+        cmd.args(BUILD_ARGS);
         cmd.arg("--target-dir")
             .arg(&target_dir)
             .current_dir(&worktree)
@@ -781,6 +792,41 @@ pub fn run(o: &Options) -> Result<i32, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_side_builds_into_a_target_folder_of_its_own() {
+        let work = Path::new("/w");
+        assert_ne!(target_dir(work, "base"), target_dir(work, "head"));
+        assert!(target_dir(work, "base").starts_with(work));
+    }
+
+    #[test]
+    fn builds_use_the_revisions_lock_file_as_it_is() {
+        assert!(BUILD_ARGS.contains(&"--locked"));
+    }
+
+    #[test]
+    fn cleanup_removes_both_target_folders() {
+        let work =
+            std::env::temp_dir().join(format!("translate-ab-cleanup-{}", std::process::id()));
+        for which in ["base", "head"] {
+            std::fs::create_dir_all(target_dir(&work, which).join("release")).unwrap();
+        }
+        std::fs::write(work.join("notes.txt"), "mine").unwrap();
+        drop(Cleanup {
+            repo: work.clone(),
+            work: work.clone(),
+            worktrees: Vec::new(),
+            keep: false,
+        });
+        let left: Vec<_> = std::fs::read_dir(&work)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        std::fs::remove_dir_all(&work).unwrap();
+        // What the user put there stays (positive control: the folder is not removed whole).
+        assert_eq!(left, ["notes.txt"]);
+    }
 
     #[test]
     fn the_tools_own_files_are_scratch_and_nothing_else() {

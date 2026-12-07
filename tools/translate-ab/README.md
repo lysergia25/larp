@@ -32,7 +32,7 @@ programs moved by themselves: a change within that is not one).
 
 One full translation of the title's shader file (26,000 programs, about two minutes on 32 cores,
 four to seven on 16 loaded ones) per revision, plus building `translate-native` in a worktree of
-each (the dependencies are built once). `--time` adds `--runs` x 2 translations of the changed
+each, into a target folder of its own (`--locked`, so by the revision's own lock file). `--time` adds `--runs` x 2 translations of the changed
 programs and 20 sampled ones, which is minutes, not hours.
 
 Passes are kept on disk (`--cache <dir>`, default `translate-ab` in your cache folder, `--no-cache`
