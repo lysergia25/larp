@@ -42,6 +42,11 @@ pub struct Listing {
     pub names: BTreeMap<Key, String>,
     /// Why a program stopped, from the first line that says so.
     pub reasons: BTreeMap<Key, String>,
+    /// The key of each program's GFX10 code, `<bytes>:<FNV-1a hex>`, from the `code` lines.
+    pub codes: BTreeMap<Key, String>,
+    /// The rules by hash on each program's container, 16 hex digits or `none`, from the
+    /// `rules` lines.
+    pub rules: BTreeMap<Key, String>,
     /// `None` when larp printed no summary (it stopped early).
     pub counts: Option<Counts>,
 }
@@ -108,6 +113,23 @@ fn parse_dxil(rest: &str) -> Option<Output> {
     })
 }
 
+/// `<bytes> <16 hex digits>`, after `code `, as `<bytes>:<hex>`.
+fn parse_code(rest: &str) -> Option<String> {
+    let mut w = rest.split_whitespace();
+    let (len, fnv, None) = (w.next()?.parse::<usize>().ok()?, w.next()?, w.next()) else {
+        return None;
+    };
+    let fnv = u64::from_str_radix(fnv, 16).ok().filter(|_| fnv.len() == 16)?;
+    Some(format!("{len}:{fnv:016x}"))
+}
+
+/// `none` or 16 hex digits, after `rules `.
+fn parse_rules(rest: &str) -> Option<String> {
+    let rest = rest.trim();
+    let hex = rest.len() == 16 && rest.bytes().all(|b| b.is_ascii_hexdigit());
+    (rest == "none" || hex).then(|| rest.to_owned())
+}
+
 pub fn parse_listing(text: &str) -> Listing {
     let mut l = Listing::default();
     for line in text.lines() {
@@ -159,6 +181,10 @@ pub fn parse_listing(text: &str) -> Listing {
             if let Some(out) = parse_dxil(d) {
                 l.outputs.insert(key, out);
             }
+        } else if let Some(code) = rest.strip_prefix("code ").and_then(parse_code) {
+            l.codes.insert(key, code);
+        } else if let Some(rules) = rest.strip_prefix("rules ").and_then(parse_rules) {
+            l.rules.insert(key, rules);
         } else if !INFO.iter().any(|p| rest.starts_with(p)) {
             l.names
                 .entry(key.clone())
@@ -325,6 +351,37 @@ shaders.rpf@0x10 water:CS #00112233aabbccdd ~deadbeefdeadbeef Cs  dxil 3 B 6437b
         assert_eq!(l.containers[key], "00112233aabbccdd");
         assert_eq!(l.names[key], "water:CS #00112233aabbccdd Ps.1");
         assert!(l.reasons.is_empty());
+    }
+
+    #[test]
+    fn code_and_rules_lines_are_keys_not_reasons() {
+        use crate::lines::{code_line, rules_line};
+        let label = "/g/shaders.rpf@0x10 water:CS #00112233aabbccdd ~deadbeefdeadbeef Cs";
+        let other = "/g/shaders.rpf@0x20 #1111111111111111 ~cafebabecafebabe Ps";
+        let text = [
+            code_line(label, 2880, 0xbb0a_7864_d480_5479),
+            rules_line(label, Some(&[0x5a; 32])),
+            code_line(other, 16, 7),
+            rules_line(other, None),
+            // Not a code line: a reason that starts with the word.
+            format!("{other}  code at 0x40 has no form"),
+        ]
+        .join("\n");
+        let l = parse_listing(&text);
+        let (water, ps) = (
+            "#00112233aabbccdd ~deadbeefdeadbeef Cs",
+            "#1111111111111111 ~cafebabecafebabe Ps",
+        );
+        assert_eq!(l.codes[water], "2880:bb0a7864d4805479");
+        assert_eq!(l.codes[ps], "16:0000000000000007");
+        assert_eq!(l.rules[water], "5a5a5a5a5a5a5a5a");
+        assert_eq!(l.rules[ps], "none");
+        assert_eq!(l.codes.len(), 2);
+        // Only the line that is no key is a reason (positive control: it is read).
+        assert_eq!(
+            l.reasons.iter().collect::<Vec<_>>(),
+            [(&ps.to_owned(), &"code at 0x40 has no form".to_owned())]
+        );
     }
 
     #[test]

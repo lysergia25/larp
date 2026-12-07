@@ -1,8 +1,9 @@
 //! `translate-native`: the translation half of `larp translate --list`, as a program that builds
 //! and runs on a Linux host (`larp` itself is a Windows program, and under Wine its allocations
-//! serialize on the process heap). It prints the lines `translate-ab` reads: per program a
-//! `time` line and, when it emitted, a `dxil` line with the hash of what it emitted, the reasons
-//! programs stopped, and the `programs` summary. It does not replace shaders, validate, or
+//! serialize on the process heap). It prints the lines `translate-ab` and `rule-audit` read: per
+//! program a `time` line, `code` and `rules` lines (the keys the rules by hash know it by) and,
+//! when it emitted, a `dxil` line with the hash of what it emitted, the reasons programs
+//! stopped, and the `programs` summary. It does not replace shaders, validate, or
 //! create host pipelines, and it translates as `larp translate` does with
 //! `LARP_SHADER_REPLACE=0`, except that it translates every container where larp translates one
 //! of those with the same DXIL code (see `winners`). Keep it in step with
@@ -21,7 +22,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use lines::{dxil_line, time_line};
+use lines::{code_line, dxil_line, rules_line, time_line};
 
 use larp_game::sgd5;
 use larp_shader::{
@@ -312,22 +313,31 @@ fn translate(
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
     };
-    translate_programs(&container, programs, &example, t);
+    let rules = emit::rules_for(&bytes);
+    // All zeros: no rule applies (`by_hash::NO_RULES`, which larp-shader does not export).
+    let rules = (rules != [0; 32]).then_some(rules);
+    translate_programs(&container, programs, rules.as_ref(), &example, t);
 }
 
+/// Translates each program and lists, besides what it emitted, the keys the rules by hash know
+/// it by (its GFX10 code's, and which rules apply to its container: `rules`).
 fn translate_programs(
     container: &Container,
     programs: Vec<NativeProgram>,
+    rules: Option<&[u8; 32]>,
     example: &dyn Fn() -> String,
     t: &mut Tally,
 ) {
     let stages = stage_labels(&programs.iter().map(|p| p.stage).collect::<Vec<_>>());
     for (p, stage) in programs.into_iter().zip(stages) {
+        let label = format!("{} {stage}", example());
+        t.lines
+            .push(code_line(&label, p.code.len(), emit::code_key(&p.code)));
+        t.lines.push(rules_line(&label, rules));
         let started = Instant::now();
         let mut first = Tally::default();
         let emitted = translate_program(container, &p, &stage, example, &mut first);
         let quads = || spill::build(&p).is_ok_and(|q| !structure::live_quad_sources(&q).is_empty());
-        let label = format!("{} {stage}", example());
         if emitted || !quads() {
             t.lines.push(time_line(&label, started.elapsed()));
             t.merge(first);

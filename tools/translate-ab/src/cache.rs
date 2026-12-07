@@ -14,7 +14,7 @@ pub struct Pass {
 
 /// First line of a stored pass; changes with the stored text's layout and with what the passes'
 /// lines mean, so an older entry is a miss.
-const FORMAT: &str = "translate-ab pass 1";
+const FORMAT: &str = "translate-ab pass 2";
 
 /// Free text on one field: no tabs or line breaks.
 fn flat(s: &str) -> String {
@@ -41,6 +41,12 @@ pub fn encode(pass: &Pass) -> String {
     }
     for (k, r) in &l.reasons {
         let _ = writeln!(out, "reason\t{k}\t{}", flat(r));
+    }
+    for (k, c) in &l.codes {
+        let _ = writeln!(out, "code\t{k}\t{c}");
+    }
+    for (k, r) in &l.rules {
+        let _ = writeln!(out, "rules\t{k}\t{r}");
     }
     out
 }
@@ -94,6 +100,8 @@ pub fn decode(text: &str) -> Result<Pass, String> {
             ("container", f) => strings(&mut l.containers, f)?,
             ("name", f) => strings(&mut l.names, f)?,
             ("reason", f) => strings(&mut l.reasons, f)?,
+            ("code", f) => strings(&mut l.codes, f)?,
+            ("rules", f) => strings(&mut l.rules, f)?,
             _ => return Err(format!("unknown line {line:?}")),
         }
     }
@@ -188,11 +196,25 @@ mod tests {
             l.names.insert(k.into(), format!("name of {k}"));
         }
         l.reasons.insert("~c Vs".into(), "emit: a\tb\nc".into());
+        l.codes.insert("~a Cs".into(), "2880:bb0a7864d4805479".into());
+        l.rules.insert("~a Cs".into(), "none".into());
+        l.rules.insert("~b Ps".into(), "5a5a5a5a5a5a5a5a".into());
         l.names.insert("~c Vs".into(), "failing".into());
         Pass {
             wall_us: 12_345_678,
             listing: l,
         }
+    }
+
+    /// Passes kept before the `code` and `rules` lines lack them: a miss, not a pass without
+    /// keys.
+    #[test]
+    fn a_pass_of_the_format_before_code_keys_is_a_miss() {
+        let old = "translate-ab pass 1\nwall\t5\ncounts\t1\t1\n";
+        assert!(decode(old).is_err());
+        // Positive control: the same lines in this format read.
+        let now = old.replacen("translate-ab pass 1", FORMAT, 1);
+        assert_eq!(decode(&now).map(|p| p.wall_us), Ok(5));
     }
 
     #[test]
