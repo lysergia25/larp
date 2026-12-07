@@ -4,6 +4,8 @@ description = "Contributor tool: which shader programs a change translates diffe
 version = "0.0.0"
 edition = "2024"
 publish = false
+# `cargo run` with no `--bin` runs the A/B, as README.md shows.
+default-run = "translate-ab"
 
 # Standalone, like the other tools: CI does not build or test it, and the root Cargo.lock does not
 # list it. Run it from a larp checkout (see README.md).
