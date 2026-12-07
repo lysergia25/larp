@@ -518,8 +518,8 @@ pub fn render(meta: &Meta, base: &Side, head: &Side, sel: &Selection) -> String 
     }
     if !have_times {
         out.push_str(
-            "\nper-program times are unavailable: a larp.exe prints them (and the hash of what \
-             it emits) only with the translate-ab change, so nothing is picked to time.\n",
+            "\nper-program times are unavailable (an executable given with --base-exe or \
+             --head-exe printed none), so nothing is picked to time.\n",
         );
     }
     out.push_str(&format!(

@@ -1,4 +1,4 @@
-//! What `larp translate --list` prints, as data.
+//! What `translate-native --list` prints, as data.
 
 use std::collections::BTreeMap;
 
@@ -36,7 +36,7 @@ pub struct Listing {
     /// What each emitted program emitted, from the `dxil` lines.
     pub outputs: BTreeMap<Key, Output>,
     /// The container each program was translated from (`#<hash>` in its label): what
-    /// `larp translate --only` takes.
+    /// `translate-native --only` takes.
     pub containers: BTreeMap<Key, String>,
     /// A readable name for each program seen in the lines.
     pub names: BTreeMap<Key, String>,
@@ -210,19 +210,20 @@ mod tests {
     #[test]
     fn names_drop_the_path_offset_and_code_hash() {
         assert_eq!(
-            display_name("shaders.rpf@0x10 water:CS #00112233aabbccdd ~deadbeef Cs"),
+            display_name("shaders.rpf@0x10 water:CS #00112233aabbccdd ~deadbeefdeadbeef Cs"),
             "water:CS #00112233aabbccdd Cs"
         );
         assert_eq!(
-            display_name("D:\\a b\\shaders.rpf@0x20 #1111111111111111 ~cafebabe Ps"),
+            display_name("D:\\a b\\shaders.rpf@0x20 #1111111111111111 ~cafebabecafebabe Ps"),
             "#1111111111111111 Ps"
         );
         // Nothing to recognise: as given.
         assert_eq!(display_name("odd label"), "odd label");
     }
 
-    /// Lines as larp prints them; `the_time_line_is_what_translate_ab_reads` and
-    /// `the_dxil_line_is_what_translate_ab_reads` in larp pin the text of the first and the last.
+    /// Lines of the shapes a listing has: the `time` and `dxil` lines `lines.rs` makes (with a
+    /// nonzero pipeline time and a `validated` line, which `translate-native` does not print
+    /// but the parser takes), a failure, and a tally line, which is no program.
     const LISTING: &str = "\
 containers   3 (0 duplicates skipped)
 programs     1 translated of 2 (10 IR instructions)

@@ -13,7 +13,7 @@ with this directory in both revisions you compare (base it on a recent `main`).
 ```sh
 # From a larp checkout:
 cargo run --release --manifest-path tools/translate-ab/Cargo.toml -- \
-    --base upstream/main --head HEAD /path/to/shaders.rpf
+    --base main --head HEAD /path/to/shaders.rpf
 # Wave64 as well, or only:
 ... --host both     # nvidia first, then amd
 ... --host amd
@@ -30,10 +30,15 @@ programs moved by themselves: a change within that is not one).
 
 ## Cost
 
-One full translation of the title's shader file (26,000 programs, about two minutes on 32 cores,
-four to seven on 16 loaded ones) per revision, plus building `translate-native` in a worktree of
-each, into a target folder of its own (`--locked`, so by the revision's own lock file). `--time` adds `--runs` x 2 translations of the changed
-programs and 20 sampled ones, which is minutes, not hours.
+Measured totals of one comparison (`--host nvidia`, the title's shader file, 26,084 programs):
+
+- cold, both sides built and translated: 8 m 46 s on a loaded 16-core box;
+- cached: 0.3 s;
+- `--time`: not yet measured.
+
+Each side is one full translation plus a build of `translate-native` in a worktree of the
+revision, into a target folder of its own (`--locked`, so by the revision's own lock file).
+`--time` adds `--runs` x 2 translations of the changed programs and 20 sampled ones.
 
 Passes are kept on disk (`--cache <dir>`, default `translate-ab` in your cache folder, `--no-cache`
 to skip) by two keys read from the revision's files with git, without building it:
@@ -61,11 +66,14 @@ Times in a cached pass are those of the run that made it.
 
 `translate-native` (`src/bin/translate-native.rs`) is the translation half of
 `larp translate --list` as a plain program that builds on Linux and Windows: it reads the same
-containers, runs the same `larp-shader` code with the same host profile (`LARP_HOST_MAX_WAVE`),
-and prints the same `time` and `dxil <bytes> B <hash>` lines. It does not replace shaders,
-validate, or create host pipelines. Compared with `larp.exe` under Wine on the title's shader file
-every one of the 25,689 emitted programs has the same size and hash, and the failures are the
-same. Keep it in step with `apps/larp/src/translate.rs` when that changes what is translated.
+containers and runs the same `larp-shader` code with the same host profile
+(`LARP_HOST_MAX_WAVE`). Unlike `larp translate` it prints, per program, a `time` line and a
+`dxil <bytes> B <hash>` line, and takes `--only <file>` (the containers to translate); larp has
+neither. It does not replace shaders, validate, or create host pipelines, so a change to the
+replacement shaders alone (`shaders/`) shows no difference here. Compared with a `larp.exe`
+patched to print the same lines (not upstream's) under Wine on the title's shader file, every one
+of the 25,689 emitted programs had the same size and hash, and the failures were the same. Keep
+it in step with `apps/larp/src/translate.rs` when that changes what is translated.
 
 Why not `larp.exe` itself: under Wine its allocations serialize on the process heap (a full pass
 used about 6 of 32 cores and took 821 s; natively 135 s). Timings from `translate-native` are

@@ -5,7 +5,7 @@ use std::fmt::Write;
 
 use crate::listing::{Counts, Key, Listing, Output, Times};
 
-/// What one full `larp translate --list` pass of a revision gave.
+/// What one full `translate-native --list` pass of a revision gave.
 #[derive(Debug, PartialEq)]
 pub struct Pass {
     pub wall_us: u64,

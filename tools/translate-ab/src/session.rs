@@ -167,8 +167,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, Failure> {
 }
 
 /// The files of the work folder the tool makes besides worktrees and the target folders: the
-/// executables it copies out (`base-larp.exe`, `head-translate-native`) and the lists of
-/// containers to translate (`only-base-nvidia.txt`).
+/// executables it copies out (`base-translate-native`, `head-translate-native.exe`) and the
+/// lists of containers to translate (`only-base-nvidia.txt`).
 fn is_scratch_file(name: &str) -> bool {
     ["base-", "head-", "only-"]
         .iter()
@@ -517,7 +517,7 @@ fn execute(inv: &Invocation) -> Result<(u64, Listing), Failure> {
         let tail: Vec<&str> = err.lines().rev().take(5).collect();
         return fail(
             format!(
-                "larp translate printed no summary ({status}); stderr ends: {}",
+                "translate-native printed no summary ({status}); stderr ends: {}",
                 tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
             ),
             ERROR,
@@ -527,7 +527,7 @@ fn execute(inv: &Invocation) -> Result<(u64, Listing), Failure> {
 }
 
 /// Writes the container hashes of the selected programs, as one side's pass lists them, for
-/// `larp translate --only`; how many there are.
+/// `translate-native --only`; how many there are.
 fn write_only(path: &Path, pass: &Pass, selection: &Selection) -> Result<usize, Failure> {
     let hashes: Vec<&str> = selection
         .all()
@@ -996,8 +996,6 @@ mod tests {
     #[test]
     fn the_tools_own_files_are_scratch_and_nothing_else() {
         for name in [
-            "base-larp",
-            "head-larp.exe",
             "base-translate-native",
             "head-translate-native.exe",
             "only-base-nvidia.txt",
