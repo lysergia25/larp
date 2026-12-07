@@ -27,7 +27,10 @@ pub fn code_line(label: &str, len: usize, fnv: u64) -> String {
 /// `<label>  rules <first 16 hex digits of the digest>`, or `rules none` when none does.
 pub fn rules_line(label: &str, digest: Option<&[u8; 32]>) -> String {
     match digest {
-        Some(d) => format!("{label}  rules {}", &blake3::Hash::from_bytes(*d).to_hex()[..16]),
+        Some(d) => format!(
+            "{label}  rules {}",
+            &blake3::Hash::from_bytes(*d).to_hex()[..16]
+        ),
         None => format!("{label}  rules none"),
     }
 }

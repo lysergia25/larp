@@ -119,7 +119,9 @@ fn parse_code(rest: &str) -> Option<String> {
     let (len, fnv, None) = (w.next()?.parse::<usize>().ok()?, w.next()?, w.next()) else {
         return None;
     };
-    let fnv = u64::from_str_radix(fnv, 16).ok().filter(|_| fnv.len() == 16)?;
+    let fnv = u64::from_str_radix(fnv, 16)
+        .ok()
+        .filter(|_| fnv.len() == 16)?;
     Some(format!("{len}:{fnv:016x}"))
 }
 

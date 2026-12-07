@@ -196,7 +196,8 @@ mod tests {
             l.names.insert(k.into(), format!("name of {k}"));
         }
         l.reasons.insert("~c Vs".into(), "emit: a\tb\nc".into());
-        l.codes.insert("~a Cs".into(), "2880:bb0a7864d4805479".into());
+        l.codes
+            .insert("~a Cs".into(), "2880:bb0a7864d4805479".into());
         l.rules.insert("~a Cs".into(), "none".into());
         l.rules.insert("~b Ps".into(), "5a5a5a5a5a5a5a5a".into());
         l.names.insert("~c Vs".into(), "failing".into());
