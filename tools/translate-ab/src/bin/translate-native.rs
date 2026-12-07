@@ -103,22 +103,35 @@ fn parse_only(text: &str) -> HashSet<String> {
         .collect()
 }
 
+/// The files under `root` (itself, if it is one), sorted. A link given as `root` is followed;
+/// links met inside folders only when they lead to a file, so a link back up cannot loop.
 fn files(root: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(meta) = std::fs::metadata(root) else {
+    walk(root, std::fs::metadata(root), out);
+}
+
+fn walk(path: &Path, meta: std::io::Result<std::fs::Metadata>, out: &mut Vec<PathBuf>) {
+    let Ok(meta) = meta else {
         return;
     };
     if meta.is_dir() {
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(root)
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
             .into_iter()
             .flatten()
             .filter_map(|e| e.ok().map(|e| e.path()))
             .collect();
         entries.sort();
         for e in entries {
-            files(&e, out);
+            let meta = std::fs::symlink_metadata(&e).and_then(|m| {
+                if m.is_symlink() {
+                    std::fs::metadata(&e).map(|t| if t.is_file() { t } else { m })
+                } else {
+                    Ok(m)
+                }
+            });
+            walk(&e, meta, out);
         }
-    } else if meta.len() <= MAX_FILE {
-        out.push(root.to_owned());
+    } else if meta.is_file() && meta.len() <= MAX_FILE {
+        out.push(path.to_owned());
     }
 }
 
@@ -516,9 +529,12 @@ mod tests {
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("a.bin"), [1]).unwrap();
         std::fs::write(dir.join("sub/b.bin"), [2]).unwrap();
+        // A link back up is not followed (it would never end).
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dir, dir.join("sub/up")).unwrap();
         let mut out = Vec::new();
         files(&dir, &mut out);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(out.len(), 2);
+        assert_eq!(out, [dir.join("a.bin"), dir.join("sub/b.bin")]);
     }
 }

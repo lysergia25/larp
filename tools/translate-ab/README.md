@@ -85,5 +85,11 @@ cargo run --release --manifest-path tools/translate-ab/Cargo.toml -- --base HEAD
 
 `--jobs` sets the worker threads of the full passes (default: all cores); `--bench-jobs` those of
 the timed runs (default 4: fewer threads steady the times of single programs). Ctrl-C and `kill`
-end the builds and runs the tool started and remove its worktrees (Unix; on Windows delete the work
-folder and run `git worktree prune`).
+end the builds and runs the tool started and remove its worktrees (Unix). A second Ctrl-C, a
+`kill -9`, or any stop on Windows leaves them: delete the work folder and run `git worktree prune`.
+
+The cache keeps the 20 passes and the 20 executables used last and removes older ones; delete the
+folder to empty it.
+
+It builds for Windows (`cargo xwin build --target x86_64-pc-windows-msvc`) but has not been run
+there.

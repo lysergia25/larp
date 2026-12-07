@@ -34,15 +34,24 @@ const ERROR: i32 = 2;
 const INTERRUPTED: i32 = 130;
 
 /// Stopping on SIGINT, SIGTERM and SIGHUP without leaving worktrees and children behind: the
-/// handler only says so, and the waits for a child look at it.
+/// handler only says so, and the tool looks at it between steps and while it waits for a child.
+/// A second signal does not wait: it kills the running child's group and exits at once (leaving
+/// the worktrees to `git worktree prune`).
 mod interrupt {
     use std::process::Child;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
     static REQUESTED: AtomicBool = AtomicBool::new(false);
+    /// The process group of the child running now, 0 for none.
+    static CHILD_GROUP: AtomicI32 = AtomicI32::new(0);
 
     pub fn requested() -> bool {
         REQUESTED.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub fn set(on: bool) {
+        REQUESTED.store(on, Ordering::SeqCst);
     }
 
     #[cfg(unix)]
@@ -50,24 +59,43 @@ mod interrupt {
         unsafe extern "C" {
             pub fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
             pub fn kill(pid: i32, sig: i32) -> i32;
+            pub fn _exit(status: i32) -> !;
         }
     }
 
     #[cfg(unix)]
     extern "C" fn on_signal(_: i32) {
-        REQUESTED.store(true, Ordering::SeqCst);
+        if REQUESTED.swap(true, Ordering::SeqCst) {
+            let group = CHILD_GROUP.load(Ordering::SeqCst);
+            // SAFETY: kill and _exit are async-signal-safe; the group is one this tool made.
+            unsafe {
+                if group > 0 {
+                    sys::kill(-group, 9);
+                }
+                sys::_exit(super::INTERRUPTED)
+            }
+        }
     }
 
     #[cfg(unix)]
     pub fn install() {
         for signum in [1, 2, 15] {
-            // SAFETY: the handler only stores to an atomic.
+            // SAFETY: the handler only touches atomics and makes async-signal-safe calls.
             unsafe { sys::signal(signum, on_signal) };
         }
     }
 
     #[cfg(not(unix))]
     pub fn install() {}
+
+    /// `child` is the one a second signal kills, until `forget`.
+    pub fn watch(child: &Child) {
+        CHILD_GROUP.store(child.id() as i32, Ordering::SeqCst);
+    }
+
+    pub fn forget() {
+        CHILD_GROUP.store(0, Ordering::SeqCst);
+    }
 
     /// Children run in a process group of their own (so Ctrl-C reaches this tool alone, which
     /// then ends them): kill the whole group, build tools and all.
@@ -82,22 +110,36 @@ mod interrupt {
     }
 }
 
+/// Stops between steps once the tool is told to.
+fn checkpoint() -> Result<(), Failure> {
+    if interrupt::requested() {
+        return fail("interrupted", INTERRUPTED);
+    }
+    Ok(())
+}
+
 fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(cmd, 0);
-    cmd.spawn()
+    let child = cmd.spawn()?;
+    interrupt::watch(&child);
+    Ok(child)
 }
 
 /// Waits for `child`, ending it (and returning the interruption) when this tool is told to stop.
 fn wait(child: &mut Child) -> Result<ExitStatus, Failure> {
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
+            Ok(Some(status)) => {
+                interrupt::forget();
+                return Ok(status);
+            }
             Ok(None) => {}
             Err(e) => return fail(format!("waiting for a command: {e}"), ERROR),
         }
         if interrupt::requested() {
             interrupt::terminate(child);
+            interrupt::forget();
             return fail("interrupted", INTERRUPTED);
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -243,6 +285,7 @@ impl Builder<'_> {
         rev: &Revision,
         cleanup: &mut Cleanup,
     ) -> Result<PathBuf, Failure> {
+        checkpoint()?;
         let work = self.work;
         let worktree = work.join(format!("{which}-wt"));
         let target_dir = target_dir(work, which);
@@ -267,6 +310,7 @@ impl Builder<'_> {
             )?;
         }
         cleanup.worktrees.push(worktree.clone());
+        checkpoint()?;
         let mut cmd = Command::new("cargo");
         cmd.args(BUILD_ARGS);
         cmd.arg("--target-dir")
@@ -310,15 +354,23 @@ fn default_cache_dir() -> Option<PathBuf> {
         .map(|d| d.join("translate-ab"))
 }
 
-/// Every file under the given paths, with what shows that it changed.
+/// Every file under the given paths, with what shows that it changed. Links in folders are
+/// followed only to files, as `translate-native` reads them.
 fn input_files(paths: &[PathBuf]) -> std::io::Result<Vec<InputFile>> {
-    fn walk(p: &Path, out: &mut Vec<InputFile>) -> std::io::Result<()> {
-        let meta = std::fs::metadata(p)?;
+    fn walk(p: &Path, meta: std::fs::Metadata, out: &mut Vec<InputFile>) -> std::io::Result<()> {
         if meta.is_dir() {
             for entry in std::fs::read_dir(p)? {
-                walk(&entry?.path(), out)?;
+                let path = entry?.path();
+                let mut meta = std::fs::symlink_metadata(&path)?;
+                if meta.is_symlink() {
+                    match std::fs::metadata(&path) {
+                        Ok(target) if target.is_file() => meta = target,
+                        _ => continue,
+                    }
+                }
+                walk(&path, meta, out)?;
             }
-        } else {
+        } else if meta.is_file() {
             let mtime = meta
                 .modified()?
                 .duration_since(UNIX_EPOCH)
@@ -333,7 +385,7 @@ fn input_files(paths: &[PathBuf]) -> std::io::Result<Vec<InputFile>> {
     }
     let mut out = Vec::new();
     for p in paths {
-        walk(p, &mut out)?;
+        walk(p, std::fs::metadata(p)?, &mut out)?;
     }
     Ok(out)
 }
@@ -346,8 +398,13 @@ fn inherited_env() -> Vec<(String, String)> {
         .collect()
 }
 
+/// How many entries of each kind (passes, executables) the cache keeps: the ones used last.
+const CACHE_KEEP: usize = 20;
+
 /// A folder of the cache, with the text that says what it is for.
 struct Entry {
+    root: PathBuf,
+    prefix: String,
     dir: PathBuf,
     key: String,
 }
@@ -355,16 +412,26 @@ struct Entry {
 impl Entry {
     fn new(root: &Path, prefix: &str, key: String) -> Entry {
         Entry {
+            root: root.to_owned(),
+            prefix: prefix.to_owned(),
             dir: root.join(format!("{prefix}-{}", cache::entry_name(&key))),
             key,
         }
     }
 
-    /// The entry's file, if it is there and the entry is for this key.
+    /// The entry's file, if it is there and the entry is for this key; marks the entry used.
     fn file(&self, name: &str) -> Option<PathBuf> {
-        let stored = std::fs::read_to_string(self.dir.join("key.txt")).ok()?;
+        let key_file = self.dir.join("key.txt");
+        let stored = std::fs::read_to_string(&key_file).ok()?;
         let file = self.dir.join(name);
-        (stored == self.key && file.is_file()).then_some(file)
+        let hit = stored == self.key && file.is_file();
+        if hit {
+            let _ = std::fs::File::options()
+                .write(true)
+                .open(&key_file)
+                .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        }
+        hit.then_some(file)
     }
 
     /// Writes the entry's file, under a name of its own until it is whole.
@@ -377,7 +444,39 @@ impl Entry {
         std::fs::write(self.dir.join("key.txt"), &self.key)?;
         let tmp = self.dir.join(format!("{name}.partial"));
         write(&tmp)?;
-        std::fs::rename(tmp, self.dir.join(name))
+        std::fs::rename(tmp, self.dir.join(name))?;
+        trim(&self.root, &self.prefix, CACHE_KEEP);
+        Ok(())
+    }
+}
+
+/// The names of the entries to remove so that `keep` are left: all but the last used.
+fn to_trim(mut entries: Vec<(String, std::time::SystemTime)>, keep: usize) -> Vec<String> {
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    entries
+        .into_iter()
+        .skip(keep)
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Removes the cache's `prefix` entries beyond the `keep` used last (by their key file's time).
+fn trim(root: &Path, prefix: &str, keep: usize) {
+    let entries = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            name.strip_prefix(prefix)?.strip_prefix('-')?;
+            let used = std::fs::metadata(e.path().join("key.txt"))
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            Some((name, used))
+        })
+        .collect();
+    for name in to_trim(entries, keep) {
+        let _ = std::fs::remove_dir_all(root.join(name));
     }
 }
 
@@ -394,6 +493,7 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Ve
 
 /// One translate-native run: how long it took and what it listed.
 fn execute(inv: &Invocation) -> Result<(u64, Listing), Failure> {
+    checkpoint()?;
     let mut cmd = Command::new(&inv.program);
     cmd.args(&inv.args)
         .envs(inv.env.iter().map(|(k, v)| (k, v)))
@@ -643,6 +743,7 @@ pub fn run(o: &Options) -> Result<i32, Failure> {
 
     let mut slower = false;
     for &host in &o.hosts {
+        checkpoint()?;
         let spec = |exe: &Path, only: Option<PathBuf>, jobs: Option<usize>| RunSpec {
             exe: exe.to_owned(),
             paths: paths.clone(),
@@ -792,6 +893,70 @@ pub fn run(o: &Options) -> Result<i32, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_files_do_not_follow_links_in_folders() {
+        let dir = std::env::temp_dir().join(format!("translate-ab-inputs-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/a.bin"), [1, 2]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dir, dir.join("sub/up")).unwrap();
+        let got = input_files(std::slice::from_ref(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let got = got.unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].path.as_str(), got[0].size),
+            (dir.join("sub/a.bin").to_str().unwrap(), 2)
+        );
+    }
+
+    #[test]
+    fn the_cache_keeps_the_entries_used_last() {
+        let at = |s: u64| UNIX_EPOCH + Duration::from_secs(s);
+        let entries = vec![
+            ("pass-b".to_owned(), at(30)),
+            ("pass-a".to_owned(), at(10)),
+            ("pass-c".to_owned(), at(20)),
+        ];
+        assert_eq!(to_trim(entries.clone(), 2), ["pass-a"]);
+        assert_eq!(to_trim(entries.clone(), 3), Vec::<String>::new());
+        assert_eq!(to_trim(entries, 0).len(), 3);
+    }
+
+    #[test]
+    fn trimming_removes_old_entries_of_one_kind_only() {
+        let root = std::env::temp_dir().join(format!("translate-ab-trim-{}", std::process::id()));
+        let entries: Vec<Entry> = (0..3)
+            .map(|i| Entry::new(&root, "pass", format!("key {i}")))
+            .collect();
+        for (i, e) in entries.iter().enumerate() {
+            e.put("pass.txt", |tmp| std::fs::write(tmp, "x")).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(e.dir.join("key.txt"))
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(100 + i as u64))
+                .unwrap();
+        }
+        let exe = Entry::new(&root, "exe", "key exe".into());
+        exe.put("x", |tmp| std::fs::write(tmp, "x")).unwrap();
+        // Using the oldest pass makes it the newest.
+        assert!(entries[0].file("pass.txt").is_some());
+        trim(&root, "pass", 2);
+        let kept = [&entries[0], &entries[1], &entries[2], &exe].map(|e| e.dir.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(kept, [true, false, true, true]);
+    }
+
+    #[test]
+    fn a_stop_is_noticed_between_steps() {
+        assert!(checkpoint().is_ok());
+        interrupt::set(true);
+        let stopped = checkpoint();
+        interrupt::set(false);
+        assert_eq!(stopped.err().map(|f| f.code), Some(INTERRUPTED));
+    }
 
     #[test]
     fn each_side_builds_into_a_target_folder_of_its_own() {
