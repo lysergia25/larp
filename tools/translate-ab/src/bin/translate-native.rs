@@ -6,7 +6,7 @@
 //! create host pipelines, and it translates as `larp translate` does with
 //! `LARP_SHADER_REPLACE=0`. Keep it in step with `apps/larp/src/translate.rs`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -147,24 +147,37 @@ fn main() {
     });
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
     let mut all = Vec::new();
     for root in &paths {
         files(root, &mut all);
     }
+    // Which of the containers with the same code is translated, decided before any is.
+    let mut idents = Vec::new();
+    for file in &all {
+        let Ok(data) = std::fs::read(file) else {
+            continue;
+        };
+        idents.extend(in_parallel(threads, &sources(&data), |job| ident(job)));
+    }
+    let keep = winners(&idents);
+    let mut first = 0;
     for file in &all {
         let Ok(data) = std::fs::read(file) else {
             continue;
         };
         let jobs = sources(&data);
+        let keep = &keep[first..first + jobs.len()];
+        first += jobs.len();
         let next = AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..threads.min(jobs.len()) {
                 s.spawn(|| {
                     let mut t = Tally::default();
-                    while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        translate(job, file, &seen, only.as_ref(), &mut t);
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = jobs.get(i) else { break };
+                        translate(job, file, keep[i], only.as_ref(), &mut t);
                     }
                     lock(&total).merge(t);
                 });
@@ -192,10 +205,89 @@ fn fatal(message: &str) -> ! {
     std::process::exit(2)
 }
 
+/// What a container is known by before it is translated: the hash of the whole container, and
+/// of its DXIL code when it has some.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ident {
+    container: [u8; 32],
+    code: Option<[u8; 32]>,
+}
+
+fn ident(source: &Source) -> Option<Ident> {
+    let bytes = source.bytes()?;
+    let code = Container::parse(&bytes).ok().and_then(|c| {
+        c.part(FourCC::DXIL)
+            .map(|p| *blake3::hash(p.data).as_bytes())
+    });
+    Some(Ident {
+        container: *blake3::hash(&bytes).as_bytes(),
+        code,
+    })
+}
+
+/// `f` of each item, in their order, on `threads` threads.
+fn in_parallel<T: Sync, R: Send>(
+    threads: usize,
+    items: &[T],
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let done = Mutex::new(Vec::with_capacity(items.len()));
+    std::thread::scope(|s| {
+        for _ in 0..threads.min(items.len()) {
+            s.spawn(|| {
+                let mut mine = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    mine.push((i, f(item)));
+                }
+                lock(&done).extend(mine);
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap_or_else(|e| e.into_inner());
+    done.sort_unstable_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Whether each container is translated. Of those whose DXIL code is the same, one is (the rest
+/// are listed as duplicates); what it emits depends on the whole container, so the one is the
+/// container with the smallest hash, whichever thread gets to it first. Containers without code,
+/// or unreadable, are all translated (to say why they fail).
+fn winners(idents: &[Option<Ident>]) -> Vec<bool> {
+    // Per code, the index of the smallest container (the first of equal ones).
+    let mut best: HashMap<[u8; 32], usize> = HashMap::new();
+    for (i, id) in idents.iter().enumerate() {
+        let Some(Ident {
+            container,
+            code: Some(code),
+        }) = *id
+        else {
+            continue;
+        };
+        best.entry(code)
+            .and_modify(|b| {
+                if idents[*b].is_some_and(|w| container < w.container) {
+                    *b = i;
+                }
+            })
+            .or_insert(i);
+    }
+    idents
+        .iter()
+        .enumerate()
+        .map(|(i, id)| match id.and_then(|id| id.code) {
+            Some(code) => best[&code] == i,
+            None => true,
+        })
+        .collect()
+}
+
 fn translate(
     source: &Source,
     path: &Path,
-    seen: &Mutex<HashSet<blake3::Hash>>,
+    keep: bool,
     only: Option<&HashSet<String>>,
     t: &mut Tally,
 ) {
@@ -218,7 +310,7 @@ fn translate(
     let code = blake3::hash(dxil);
     let code16 = code.to_hex()[..16].to_owned();
     let example = || format!("{} ~{code16}", example());
-    if !lock(seen).insert(code) {
+    if !keep {
         t.duplicates += 1;
         t.lines.push(format!("{}  duplicate", example()));
         return;
@@ -367,6 +459,37 @@ mod tests {
             ),
             "shaders.rpf@0x10 a:b #00112233aabbccdd ~deadbeefdeadbeef Cs  dxil 3 B 6437b3ac38465133"
         );
+    }
+
+    fn id(container: u8, code: u8) -> Option<Ident> {
+        Some(Ident {
+            container: [container; 32],
+            code: Some([code; 32]),
+        })
+    }
+
+    #[test]
+    fn of_containers_with_the_same_code_the_smallest_is_translated() {
+        // Code 7 in containers 9, 3 and 5: container 3 is translated, wherever it is.
+        let idents = [id(9, 7), id(4, 8), id(3, 7), None, id(5, 7)];
+        assert_eq!(winners(&idents), [false, true, true, true, false]);
+        let mut reversed = idents;
+        reversed.reverse();
+        assert_eq!(winners(&reversed), [false, true, true, true, false]);
+        // A container without code is translated, to say why it fails.
+        let no_code = Some(Ident {
+            container: [1; 32],
+            code: None,
+        });
+        assert_eq!(winners(&[no_code, no_code]), [true, true]);
+    }
+
+    #[test]
+    fn parallel_results_keep_their_order() {
+        let items: Vec<u32> = (0..1000).collect();
+        let got = in_parallel(8, &items, |n| n * 2);
+        assert_eq!(got, items.iter().map(|n| n * 2).collect::<Vec<_>>());
+        assert!(in_parallel(8, &[] as &[u32], |n| *n).is_empty());
     }
 
     #[test]

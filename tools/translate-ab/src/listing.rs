@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 /// A program's name for comparing runs: the hash of its code and its stage
 /// (`~<code hash> <stage>` in the line's label). Containers whose code is the same are translated
-/// once, and which of them is not up to the runs, so the container is no part of the name.
+/// once, from the one with the smallest hash: the same one in every run.
 pub type Key = String;
 
 /// A program's times in one run, in microseconds.

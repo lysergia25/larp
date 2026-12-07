@@ -71,6 +71,18 @@ Why not `larp.exe` itself: under Wine its allocations serialize on the process h
 used about 6 of 32 cores and took 821 s; natively 135 s). Timings from `translate-native` are
 Linux's or Windows' own, not the game's.
 
+Of containers with the same DXIL code, `translate-native` translates the one with the smallest
+hash and lists the others as duplicates, so a pass is the same in every run. To check that after
+changing it, compare one executable with itself (an A/A run): the report must say "0 of ...
+programs emitted by both changed" and no failures gained or lost.
+
+```sh
+cargo build --release --manifest-path tools/translate-ab/Cargo.toml --bin translate-native
+cargo run --release --manifest-path tools/translate-ab/Cargo.toml -- --base HEAD --head HEAD \
+    --base-exe tools/translate-ab/target/release/translate-native \
+    --head-exe tools/translate-ab/target/release/translate-native /path/to/shaders.rpf
+```
+
 `--jobs` sets the worker threads of the full passes (default: all cores); `--bench-jobs` those of
 the timed runs (default 4: fewer threads steady the times of single programs). Ctrl-C and `kill`
 end the builds and runs the tool started and remove its worktrees (Unix; on Windows delete the work
