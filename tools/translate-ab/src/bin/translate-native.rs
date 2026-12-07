@@ -1,0 +1,394 @@
+//! `translate-native`: the translation half of `larp translate --list`, as a program that builds
+//! and runs on a Linux host (`larp` itself is a Windows program, and under Wine its allocations
+//! serialize on the process heap). It prints the lines `translate-ab` reads: per program a
+//! `time` line and, when it emitted, a `dxil` line with the hash of what it emitted, the reasons
+//! programs stopped, and the `programs` summary. It does not replace shaders, validate, or
+//! create host pipelines, and it translates as `larp translate` does with
+//! `LARP_SHADER_REPLACE=0`. Keep it in step with `apps/larp/src/translate.rs`.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use larp_game::sgd5;
+use larp_shader::{
+    Container, FourCC, HwStage, NativeProgram, ShaderError, emit, io, native_programs, resource,
+    spill, structure,
+};
+
+/// Files above this size are skipped, as `larp translate` does.
+const MAX_FILE: u64 = 2 << 30;
+
+/// A shader container in a file: as is, or packed in an SGD5 record.
+enum Source<'a> {
+    Raw { offset: usize, data: &'a [u8] },
+    Packed(sgd5::Record<'a>),
+}
+
+impl Source<'_> {
+    fn bytes(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+        match self {
+            Source::Raw { data, .. } => Some(std::borrow::Cow::Borrowed(data)),
+            Source::Packed(r) => r.unpack().map(std::borrow::Cow::Owned),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Source::Raw { offset, .. } => format!("@{offset:#x}"),
+            Source::Packed(r) => format!("@{:#x} {}", r.offset, r.name.unwrap_or("?")),
+        }
+    }
+}
+
+/// The packed records of SGD5 data, and every container stored as is.
+fn sources(data: &[u8]) -> Vec<Source<'_>> {
+    let mut out: Vec<Source<'_>> = Vec::new();
+    if sgd5::is_sgd5(data) {
+        out.extend(sgd5::records(data).map(Source::Packed));
+    }
+    let raw = memchr::memmem::find_iter(data, b"DXBC").filter_map(|offset| {
+        let size = Container::parse(&data[offset..]).ok()?.size;
+        Some(Source::Raw {
+            offset,
+            data: &data[offset..offset + size],
+        })
+    });
+    out.extend(raw);
+    out
+}
+
+#[derive(Default)]
+struct Tally {
+    containers: usize,
+    duplicates: usize,
+    programs: usize,
+    translated: usize,
+    instructions: usize,
+    lines: Vec<String>,
+}
+
+impl Tally {
+    fn fail(&mut self, reason: String, at: impl FnOnce() -> String) {
+        let e = at();
+        self.lines.push(format!("{e}  {reason}"));
+    }
+
+    fn merge(&mut self, o: Tally) {
+        self.containers += o.containers;
+        self.duplicates += o.duplicates;
+        self.programs += o.programs;
+        self.translated += o.translated;
+        self.instructions += o.instructions;
+        self.lines.extend(o.lines);
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn parse_only(text: &str) -> HashSet<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn files(root: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(meta) = std::fs::metadata(root) else {
+        return;
+    };
+    if meta.is_dir() {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        entries.sort();
+        for e in entries {
+            files(&e, out);
+        }
+    } else if meta.len() <= MAX_FILE {
+        out.push(root.to_owned());
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (mut paths, mut jobs, mut only) = (Vec::new(), None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--list" => {}
+            "--jobs" => jobs = it.next().and_then(|v| v.parse::<usize>().ok()),
+            "--only" => only = it.next().cloned(),
+            p if p.starts_with("--") => fatal(&format!("unknown option {p}")),
+            p => paths.push(PathBuf::from(p)),
+        }
+    }
+    if paths.is_empty() {
+        fatal("usage: translate-native [--list] [--jobs <n>] [--only <file>] <path>...");
+    }
+    if std::env::var_os("LARP_VIEW_LIMIT").is_some() {
+        fatal("LARP_VIEW_LIMIT is not supported: use larp translate");
+    }
+    if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        emit::set_host_max_wave(n);
+    }
+    let only = only.map(|f| {
+        parse_only(&std::fs::read_to_string(&f).unwrap_or_else(|e| fatal(&format!("{f}: {e}"))))
+    });
+    let threads =
+        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let seen = Mutex::new(HashSet::new());
+    let total = Mutex::new(Tally::default());
+    let mut all = Vec::new();
+    for root in &paths {
+        files(root, &mut all);
+    }
+    for file in &all {
+        let Ok(data) = std::fs::read(file) else {
+            continue;
+        };
+        let jobs = sources(&data);
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads.min(jobs.len()) {
+                s.spawn(|| {
+                    let mut t = Tally::default();
+                    while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        translate(job, file, &seen, only.as_ref(), &mut t);
+                    }
+                    lock(&total).merge(t);
+                });
+            }
+        });
+    }
+    let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
+    println!(
+        "containers   {} ({} duplicates skipped)",
+        t.containers, t.duplicates
+    );
+    println!(
+        "programs     {} translated of {} ({} IR instructions)",
+        t.translated, t.programs, t.instructions
+    );
+    let mut lines = t.lines;
+    lines.sort();
+    for l in lines {
+        println!("{l}");
+    }
+}
+
+fn fatal(message: &str) -> ! {
+    eprintln!("translate-native: {message}");
+    std::process::exit(2)
+}
+
+fn translate(
+    source: &Source,
+    path: &Path,
+    seen: &Mutex<HashSet<blake3::Hash>>,
+    only: Option<&HashSet<String>>,
+    t: &mut Tally,
+) {
+    let example = || format!("{}{}", path.display(), source.label());
+    let Some(bytes) = source.bytes() else {
+        return t.fail("corrupt record".into(), example);
+    };
+    let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    if only.is_some_and(|only| !only.contains(&hash)) {
+        return;
+    }
+    let example = || format!("{}{} #{hash}", path.display(), source.label());
+    t.containers += 1;
+    let Ok(container) = Container::parse(&bytes) else {
+        return t.fail("no DXIL part (SM5 or older)".into(), example);
+    };
+    let Some(dxil) = container.part(FourCC::DXIL).map(|p| p.data) else {
+        return t.fail("no DXIL part (SM5 or older)".into(), example);
+    };
+    let code = blake3::hash(dxil);
+    let code16 = code.to_hex()[..16].to_owned();
+    let example = || format!("{} ~{code16}", example());
+    if !lock(seen).insert(code) {
+        t.duplicates += 1;
+        t.lines.push(format!("{}  duplicate", example()));
+        return;
+    }
+    let programs = match native_programs(dxil) {
+        Ok(p) => p,
+        Err(e) => return t.fail(e.to_string(), example),
+    };
+    translate_programs(&container, programs, &example, t);
+}
+
+fn translate_programs(
+    container: &Container,
+    programs: Vec<NativeProgram>,
+    example: &dyn Fn() -> String,
+    t: &mut Tally,
+) {
+    for p in programs {
+        let started = Instant::now();
+        let mut first = Tally::default();
+        let emitted = translate_program(container, &p, example, &mut first);
+        let quads = || spill::build(&p).is_ok_and(|q| !structure::live_quad_sources(&q).is_empty());
+        let label = format!("{} {:?}", example(), p.stage);
+        if emitted || !quads() {
+            t.lines.push(time_line(&label, started.elapsed()));
+            t.merge(first);
+            continue;
+        }
+        // As `larp translate` does: once more with the killed lanes leaving at the kill.
+        let mut again = Tally::default();
+        structure::without_live_quads(|| translate_program(container, &p, example, &mut again));
+        t.lines.push(time_line(&label, started.elapsed()));
+        t.merge(again);
+    }
+}
+
+fn time_line(label: &str, translating: Duration) -> String {
+    format!("{label}  time {} us pipeline 0 us", translating.as_micros())
+}
+
+fn dxil_line(label: &str, dxil: &[u8]) -> String {
+    format!(
+        "{label}  dxil {} B {}",
+        dxil.len(),
+        &blake3::hash(dxil).to_hex()[..16]
+    )
+}
+
+/// Whether the program was emitted; the reasons it was not, and its `dxil` line, go to `t`.
+fn translate_program(
+    container: &Container,
+    p: &NativeProgram,
+    example: &dyn Fn() -> String,
+    t: &mut Tally,
+) -> bool {
+    t.programs += 1;
+    let at = |offset: usize| format!("{} {:?} at {offset:#x}", example(), p.stage);
+    let plain = || format!("{} {:?}", example(), p.stage);
+    let program = match spill::build(p) {
+        Ok(program) => program,
+        Err(e) => {
+            let reason = match e {
+                ShaderError::Unsupported { what, .. } => format!("unsupported: {what}"),
+                e => e.to_string(),
+            };
+            t.fail(reason, plain);
+            return false;
+        }
+    };
+    let program = emit::sites::substituted(container, p, &program).unwrap_or(program);
+    t.translated += 1;
+    t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
+    let structured = structure::structure(&program);
+    let lanes = structured.as_ref().ok();
+    let res = match resource::track(&program, &p.layout, p.stage, lanes) {
+        Ok(r) => Some(r),
+        Err(ShaderError::Unsupported { offset, what }) => {
+            t.fail(format!("resources: {what}"), || at(offset));
+            None
+        }
+        Err(e) => {
+            t.fail(e.to_string(), plain);
+            None
+        }
+    };
+    let graphics = matches!(p.stage, HwStage::Vs | HwStage::Ps);
+    let mut raised = None;
+    if graphics || p.stage == HwStage::Cs || p.stage == HwStage::Ms {
+        match io::raise(&program, p) {
+            Ok(r) => raised = Some(r),
+            Err(ShaderError::Unsupported { offset, what }) => {
+                t.fail(format!("I/O: {what}"), || at(offset))
+            }
+            Err(e) => t.fail(e.to_string(), plain),
+        }
+    }
+    let structured = match structured {
+        Ok(s) => Some(s),
+        Err(e) => {
+            let reason = match e {
+                ShaderError::Unsupported { what, .. } => format!("structure: {what}"),
+                ShaderError::Isa { reason, .. } => format!("structure: {reason}"),
+                e => e.to_string(),
+            };
+            t.fail(reason, plain);
+            None
+        }
+    };
+    let (Some(r), Some(i), Some(s)) = (res, raised, structured) else {
+        return false;
+    };
+    match emit::emit(container, p, &program, &s, &i, &r) {
+        Ok(shader) => {
+            t.lines.push(dxil_line(&plain(), &shader.dxil));
+            true
+        }
+        Err(ShaderError::Unsupported { offset, what }) => {
+            t.fail(format!("emit: {what}"), || at(offset));
+            false
+        }
+        Err(e) => {
+            t.fail(format!("emit: {e}"), plain);
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lines `translate-ab` parses; `apps/larp/src/translate.rs` pins the same texts.
+    #[test]
+    fn the_lines_are_those_larp_translate_prints() {
+        assert_eq!(
+            time_line(
+                "shaders.rpf@0x10 a:b #00112233aabbccdd ~deadbeef Cs",
+                Duration::from_micros(1234)
+            ),
+            "shaders.rpf@0x10 a:b #00112233aabbccdd ~deadbeef Cs  time 1234 us pipeline 0 us"
+        );
+        assert_eq!(
+            dxil_line(
+                "shaders.rpf@0x10 a:b #00112233aabbccdd ~deadbeefdeadbeef Cs",
+                b"abc"
+            ),
+            "shaders.rpf@0x10 a:b #00112233aabbccdd ~deadbeefdeadbeef Cs  dxil 3 B 6437b3ac38465133"
+        );
+    }
+
+    #[test]
+    fn an_only_file_lists_one_hash_per_line() {
+        let mut got: Vec<_> =
+            parse_only("00112233aabbccdd\n\n  # a note\n  ffeeddcc99887766  \r\n")
+                .into_iter()
+                .collect();
+        got.sort();
+        assert_eq!(got, ["00112233aabbccdd", "ffeeddcc99887766"]);
+    }
+
+    #[test]
+    fn a_folder_is_searched_for_files() {
+        let dir =
+            std::env::temp_dir().join(format!("translate-native-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.bin"), [1]).unwrap();
+        std::fs::write(dir.join("sub/b.bin"), [2]).unwrap();
+        let mut out = Vec::new();
+        files(&dir, &mut out);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(out.len(), 2);
+    }
+}

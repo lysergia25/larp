@@ -1,0 +1,68 @@
+# translate-ab
+
+Which shader programs does my change translate differently? `translate-ab` translates the
+title's shader file with a base and a head revision and tells you which programs emit different
+DXIL (how many bytes more or less), which no longer translate, and which newly do: the "DXIL byte
+delta" a `shader` PR needs, for both wave32 (NVIDIA, the default) and wave64 (AMD). With `--time`
+it also times the changed programs, against a sample of unchanged ones that shows the noise.
+
+It is a standalone tool (its own `Cargo.toml` and `Cargo.lock`, outside the workspace: CI does not
+build it). It needs your own copy of the game's shader file (never commit it) and a larp checkout
+with this directory in both revisions you compare (base it on a recent `main`).
+
+```sh
+# From a larp checkout:
+cargo run --release --manifest-path tools/translate-ab/Cargo.toml -- \
+    --base upstream/main --head HEAD /path/to/shaders.rpf
+# Wave64 as well, or only:
+... --host both     # nvidia first, then amd
+... --host amd
+# Time the changed programs (three alternating runs per revision) and sample unchanged ones:
+... --time
+# Under `git bisect run`: exit 1 when the head's changed + sampled programs take > 10% longer
+... --time --fail-if-slower 10%
+```
+
+The report is markdown for the PR: the passes' wall times, the programs whose output changed
+(count and the largest 20 with sizes), failures gained and lost with the reason, and with `--time`
+the timing of the changed programs and of the sample (median, min - max, and how far unchanged
+programs moved by themselves: a change within that is not one).
+
+## Cost
+
+One full translation of the title's shader file (26,000 programs, about two minutes on 32 cores,
+four to seven on 16 loaded ones) per revision, plus building `translate-native` in a worktree of
+each (the dependencies are built once). `--time` adds `--runs` x 2 translations of the changed
+programs and 20 sampled ones, which is minutes, not hours.
+
+Passes are kept on disk (`--cache <dir>`, default `translate-ab` in your cache folder, `--no-cache`
+to skip) by the key larp's own shader cache goes by: the translator's sources (`larp_shader::sources()`),
+`shader_cache.rs`, the version, and the rules by hash, read from the revision's files with
+`git show`, plus the host, `--jobs`, the `LARP_*` and `RUSTFLAGS` variables, the shader file's size
+and modification time, and the digest of `translate-native`'s source. So:
+
+- two revisions with the same key (a docs, app or test-only change) are reported "translation
+  unchanged (same shader key ...)" in a fraction of a second, with nothing built or run;
+- a revision that translates as one you already ran is not translated or built again (the
+  second PR against the same `main` costs one pass).
+
+Times in a cached pass are those of the run that made it.
+
+## The translator it runs
+
+`translate-native` (`src/bin/translate-native.rs`) is the translation half of
+`larp translate --list` as a plain program that builds on Linux and Windows: it reads the same
+containers, runs the same `larp-shader` code with the same host profile (`LARP_HOST_MAX_WAVE`),
+and prints the same `time` and `dxil <bytes> B <hash>` lines. It does not replace shaders,
+validate, or create host pipelines. Compared with `larp.exe` under Wine on the title's shader file
+every one of the 25,689 emitted programs has the same size and hash, and the failures are the
+same. Keep it in step with `apps/larp/src/translate.rs` when that changes what is translated.
+
+Why not `larp.exe` itself: under Wine its allocations serialize on the process heap (a full pass
+used about 6 of 32 cores and took 821 s; natively 135 s). Timings from `translate-native` are
+Linux's or Windows' own, not the game's.
+
+`--jobs` sets the worker threads of the full passes (default: all cores); `--bench-jobs` those of
+the timed runs (default 4: fewer threads steady the times of single programs). Ctrl-C and `kill`
+end the builds and runs the tool started and remove its worktrees (Unix; on Windows delete the work
+folder and run `git worktree prune`).

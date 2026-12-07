@@ -1,0 +1,776 @@
+//! One comparison, start to end: build both revisions, run them, report.
+//! The decisions are in the other modules; this is the process and file handling around them.
+
+use std::fmt::Display;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use crate::cache::{self, InputFile, KeyParts, Pass};
+use crate::command::{self, Invocation, Options, RunSpec};
+use crate::key::{self, Decision, Tree};
+use crate::listing::{Listing, parse_listing};
+use crate::plan::{self, Selection};
+use crate::report::{self, Meta, RunData, Side};
+
+/// A reason to stop, and the exit status for it.
+pub struct Failure {
+    pub message: String,
+    pub code: i32,
+}
+
+fn fail<T>(message: impl Display, code: i32) -> Result<T, Failure> {
+    Err(Failure {
+        message: message.to_string(),
+        code,
+    })
+}
+
+/// Exit status for a revision that does not build, which `git bisect run` reads as "skip".
+const BUILD_FAILED: i32 = 125;
+const ERROR: i32 = 2;
+/// What a shell reports for a run stopped by Ctrl-C.
+const INTERRUPTED: i32 = 130;
+
+/// Stopping on SIGINT, SIGTERM and SIGHUP without leaving worktrees and children behind: the
+/// handler only says so, and the waits for a child look at it.
+mod interrupt {
+    use std::process::Child;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    pub fn requested() -> bool {
+        REQUESTED.load(Ordering::SeqCst)
+    }
+
+    #[cfg(unix)]
+    mod sys {
+        unsafe extern "C" {
+            pub fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+            pub fn kill(pid: i32, sig: i32) -> i32;
+        }
+    }
+
+    #[cfg(unix)]
+    extern "C" fn on_signal(_: i32) {
+        REQUESTED.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(unix)]
+    pub fn install() {
+        for signum in [1, 2, 15] {
+            // SAFETY: the handler only stores to an atomic.
+            unsafe { sys::signal(signum, on_signal) };
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn install() {}
+
+    /// Children run in a process group of their own (so Ctrl-C reaches this tool alone, which
+    /// then ends them): kill the whole group, build tools and all.
+    pub fn terminate(child: &mut Child) {
+        #[cfg(unix)]
+        {
+            // SAFETY: plain system call on the group this tool made.
+            unsafe { sys::kill(-(child.id() as i32), 9) };
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    cmd.spawn()
+}
+
+/// Waits for `child`, ending it (and returning the interruption) when this tool is told to stop.
+fn wait(child: &mut Child) -> Result<ExitStatus, Failure> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(e) => return fail(format!("waiting for a command: {e}"), ERROR),
+        }
+        if interrupt::requested() {
+            interrupt::terminate(child);
+            return fail("interrupted", INTERRUPTED);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String, Failure> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .or_else(|e| fail(format!("cannot run git: {e}"), ERROR))?;
+    if !out.status.success() {
+        return fail(
+            format!(
+                "git {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+            ERROR,
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// The files of the work folder the tool makes besides worktrees and the target folder: the
+/// executables it copies out (`base-larp.exe`, `head-translate-native`) and the lists of
+/// containers to translate (`only-base-nvidia.txt`).
+fn is_scratch_file(name: &str) -> bool {
+    ["base-", "head-", "only-"]
+        .iter()
+        .any(|p| name.strip_prefix(p).is_some_and(|rest| rest != "wt"))
+}
+
+/// A revision: how the report names it, and its commit.
+struct Revision {
+    label: String,
+    hash: String,
+}
+
+/// Removes what a session made, unless asked to keep it.
+struct Cleanup {
+    repo: PathBuf,
+    work: PathBuf,
+    worktrees: Vec<PathBuf>,
+    keep: bool,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        for wt in &self.worktrees {
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&self.repo)
+                .args(["worktree", "remove", "--force"])
+                .arg(wt)
+                .output();
+        }
+        let _ = std::fs::remove_dir_all(self.work.join("target"));
+        for entry in std::fs::read_dir(&self.work)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = entry.file_name();
+            if is_scratch_file(&name.to_string_lossy()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        // Only if nothing else is in it.
+        let _ = std::fs::remove_dir(&self.work);
+    }
+}
+
+/// The executable a build leaves in the target folder.
+fn exe_file() -> &'static str {
+    if cfg!(windows) {
+        "translate-native.exe"
+    } else {
+        "translate-native"
+    }
+}
+
+fn resolve(which: &str, rev: &str, repo: &Path) -> Result<Revision, Failure> {
+    let hash = git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
+    .or_else(|_| {
+        fail(
+            format!("{which} revision {rev:?} is not a commit here"),
+            ERROR,
+        )
+    })?;
+    let short = &hash[..hash.len().min(10)];
+    let label = if rev.starts_with(short) {
+        rev.to_owned()
+    } else {
+        format!("{rev} ({short})")
+    };
+    Ok(Revision { label, hash })
+}
+
+/// Everything building needs, shared by the two revisions.
+struct Builder<'a> {
+    repo: &'a Path,
+    work: &'a Path,
+}
+
+impl Builder<'_> {
+    /// Builds the revision in a worktree of its own, into the one target folder (the
+    /// dependencies are built once), and copies the executable out of it.
+    fn build(
+        &self,
+        which: &str,
+        rev: &Revision,
+        cleanup: &mut Cleanup,
+    ) -> Result<PathBuf, Failure> {
+        let work = self.work;
+        let worktree = work.join(format!("{which}-wt"));
+        let target_dir = work.join("target");
+        eprintln!(
+            "translate-ab: building {} in {}",
+            rev.label,
+            worktree.display()
+        );
+        if worktree.exists() {
+            git(&worktree, &["checkout", "-q", "--detach", &rev.hash])?;
+        } else {
+            git(
+                self.repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--detach",
+                    &worktree.display().to_string(),
+                    &rev.hash,
+                ],
+            )?;
+        }
+        cleanup.worktrees.push(worktree.clone());
+        let mut cmd = Command::new("cargo");
+        cmd.args([
+            "build",
+            "--release",
+            "--bin",
+            "translate-native",
+            "--manifest-path",
+            "tools/translate-ab/Cargo.toml",
+        ]);
+        cmd.arg("--target-dir")
+            .arg(&target_dir)
+            .current_dir(&worktree)
+            // Build output is progress, not the report.
+            .stdout(Stdio::from(std::io::stderr()))
+            .stdin(Stdio::null());
+        let mut child =
+            spawn(&mut cmd).or_else(|e| fail(format!("cannot run cargo: {e}"), ERROR))?;
+        let status = wait(&mut child)?;
+        if !status.success() {
+            return fail(
+                format!("{} does not build ({status})", rev.label),
+                BUILD_FAILED,
+            );
+        }
+        let name = exe_file();
+        let built = target_dir.join("release").join(name);
+        let exe = work.join(format!("{which}-{name}"));
+        std::fs::copy(&built, &exe).or_else(|e| {
+            fail(
+                format!("no translate-native at {}: {e}", built.display()),
+                ERROR,
+            )
+        })?;
+        Ok(exe)
+    }
+}
+
+/// The folder translate-ab keeps its cache in.
+fn default_cache_dir() -> Option<PathBuf> {
+    let var = |n: &str| {
+        std::env::var_os(n)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    var("XDG_CACHE_HOME")
+        .or_else(|| var("HOME").map(|h| h.join(".cache")))
+        .or_else(|| var("LOCALAPPDATA"))
+        .map(|d| d.join("translate-ab"))
+}
+
+/// Every file under the given paths, with what shows that it changed.
+fn input_files(paths: &[PathBuf]) -> std::io::Result<Vec<InputFile>> {
+    fn walk(p: &Path, out: &mut Vec<InputFile>) -> std::io::Result<()> {
+        let meta = std::fs::metadata(p)?;
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(p)? {
+                walk(&entry?.path(), out)?;
+            }
+        } else {
+            let mtime = meta
+                .modified()?
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            out.push(InputFile {
+                path: p.display().to_string(),
+                size: meta.len(),
+                mtime_secs: mtime,
+            });
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    for p in paths {
+        walk(p, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// The variables larp and its build see that the tool does not set itself.
+fn inherited_env() -> Vec<(String, String)> {
+    std::env::vars()
+        .filter(|(k, _)| k.starts_with("LARP_") || k == "RUSTFLAGS")
+        .filter(|(k, _)| k != "LARP_SHADER_REPLACE" && k != "LARP_HOST_MAX_WAVE")
+        .collect()
+}
+
+/// A folder of the cache, with the text that says what it is for.
+struct Entry {
+    dir: PathBuf,
+    key: String,
+}
+
+impl Entry {
+    fn new(root: &Path, prefix: &str, key: String) -> Entry {
+        Entry {
+            dir: root.join(format!("{prefix}-{}", cache::entry_name(&key))),
+            key,
+        }
+    }
+
+    /// The entry's file, if it is there and the entry is for this key.
+    fn file(&self, name: &str) -> Option<PathBuf> {
+        let stored = std::fs::read_to_string(self.dir.join("key.txt")).ok()?;
+        let file = self.dir.join(name);
+        (stored == self.key && file.is_file()).then_some(file)
+    }
+
+    /// Writes the entry's file, under a name of its own until it is whole.
+    fn put(
+        &self,
+        name: &str,
+        write: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        std::fs::write(self.dir.join("key.txt"), &self.key)?;
+        let tmp = self.dir.join(format!("{name}.partial"));
+        write(&tmp)?;
+        std::fs::rename(tmp, self.dir.join(name))
+    }
+}
+
+/// Reads a child's output on a thread of its own, so a full pipe never stops the child.
+fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    })
+}
+
+/// One translate-native run: how long it took and what it listed.
+fn execute(inv: &Invocation) -> Result<(u64, Listing), Failure> {
+    let mut cmd = Command::new(&inv.program);
+    cmd.args(&inv.args)
+        .envs(inv.env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for k in &inv.unset {
+        cmd.env_remove(k);
+    }
+    let started = Instant::now();
+    let mut child =
+        spawn(&mut cmd).or_else(|e| fail(format!("cannot run {}: {e}", inv.program), ERROR))?;
+    let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    let status = wait(&mut child)?;
+    let wall_us = started.elapsed().as_micros() as u64;
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    let listing = parse_listing(&String::from_utf8_lossy(&stdout));
+    if listing.counts.is_none() {
+        let err = String::from_utf8_lossy(&stderr);
+        let tail: Vec<&str> = err.lines().rev().take(5).collect();
+        return fail(
+            format!(
+                "larp translate printed no summary ({status}); stderr ends: {}",
+                tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+            ),
+            ERROR,
+        );
+    }
+    Ok((wall_us, listing))
+}
+
+/// Writes the container hashes of the selected programs, as one side's pass lists them, for
+/// `larp translate --only`; how many there are.
+fn write_only(path: &Path, pass: &Pass, selection: &Selection) -> Result<usize, Failure> {
+    let hashes: Vec<&str> = selection
+        .all()
+        .iter()
+        .filter_map(|k| pass.listing.containers.get(k).map(String::as_str))
+        .collect();
+    let mut text = hashes.join("\n");
+    text.push('\n');
+    std::fs::write(path, text).or_else(|e| fail(format!("{}: {e}", path.display()), ERROR))?;
+    Ok(hashes.len())
+}
+
+/// A revision's files, from git.
+struct GitTree<'a> {
+    repo: &'a Path,
+    rev: &'a str,
+}
+
+impl Tree for GitTree<'_> {
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(self.repo)
+            .args(["show", &format!("{}:{path}", self.rev)])
+            .output()
+            .ok()?;
+        out.status.success().then_some(out.stdout)
+    }
+
+    fn list(&self, dir: &str) -> Vec<String> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(self.repo)
+            .args(["ls-tree", "-r", "--name-only", self.rev, "--", dir])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// The executables of the two revisions: given, kept from an earlier run (by what the revision
+/// translates by), or built on first use.
+struct Exes<'a> {
+    builder: Builder<'a>,
+    cache_root: Option<&'a Path>,
+    revs: [&'a Revision; 2],
+    keys: [&'a str; 2],
+    engines: [&'a str; 2],
+    given: [Option<&'a PathBuf>; 2],
+    built: [Option<PathBuf>; 2],
+}
+
+impl Exes<'_> {
+    fn get(&mut self, i: usize, cleanup: &mut Cleanup) -> Result<PathBuf, Failure> {
+        if let Some(exe) = &self.built[i] {
+            return Ok(exe.clone());
+        }
+        let which = ["base", "head"][i];
+        let exe = if let Some(given) = self.given[i] {
+            given.clone()
+        } else {
+            let exe_file = exe_file();
+            let entry = self.cache_root.map(|root| {
+                Entry::new(
+                    root,
+                    "exe",
+                    format!(
+                        "translate-ab translate-native\ntranslation {}\nengine {}\nrustflags {}\n",
+                        self.keys[i],
+                        self.engines[i],
+                        std::env::var("RUSTFLAGS").unwrap_or_default()
+                    ),
+                )
+            });
+            match entry.as_ref().and_then(|e| e.file(exe_file)) {
+                Some(kept) => {
+                    eprintln!(
+                        "translate-ab: {which} translate-native from the cache ({})",
+                        kept.display()
+                    );
+                    kept
+                }
+                None => {
+                    let built = self.builder.build(which, self.revs[i], cleanup)?;
+                    if let Some(entry) = &entry
+                        && let Err(e) =
+                            entry.put(exe_file, |tmp| std::fs::copy(&built, tmp).map(drop))
+                    {
+                        eprintln!("translate-ab: cannot keep the {which} translate-native: {e}");
+                    }
+                    built
+                }
+            }
+        };
+        self.built[i] = Some(exe.clone());
+        Ok(exe)
+    }
+}
+
+pub fn run(o: &Options) -> Result<i32, Failure> {
+    let started = Instant::now();
+    interrupt::install();
+    let repo = PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"])?);
+    let (base_rev, head_rev) = (
+        resolve("base", &o.base, &repo)?,
+        resolve("head", &o.head, &repo)?,
+    );
+    // What each revision translates by, from its files: no build needed to know it.
+    let keys = [&base_rev, &head_rev].map(|r| {
+        let tree = GitTree {
+            repo: &repo,
+            rev: &r.hash,
+        };
+        key::key_or_commit(key::translation_key(&tree), &r.hash)
+    });
+    if o.base_exe.is_none()
+        && o.head_exe.is_none()
+        && let Decision::Unchanged(k) = key::decide(&keys[0], &keys[1])
+    {
+        println!(
+            "### translate-ab: `{}` -> `{}`\n\ntranslation unchanged (same shader key {k})",
+            base_rev.label, head_rev.label
+        );
+        eprintln!(
+            "translate-ab: translation unchanged (same shader key {k}); nothing built or run"
+        );
+        return Ok(0);
+    }
+    let work = o.work.clone().unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("translate-ab-{}", std::process::id()))
+    });
+    std::fs::create_dir_all(&work).or_else(|e| fail(format!("{}: {e}", work.display()), ERROR))?;
+    let work = work.canonicalize().unwrap_or(work);
+    let mut cleanup = Cleanup {
+        repo: repo.clone(),
+        work: work.clone(),
+        worktrees: Vec::new(),
+        keep: o.keep,
+    };
+    let paths: Vec<PathBuf> = o
+        .paths
+        .iter()
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+        .collect();
+    let cache_root = if o.no_cache {
+        None
+    } else {
+        o.cache.clone().or_else(default_cache_dir)
+    };
+    let inputs = input_files(&paths).or_else(|e| fail(format!("shader files: {e}"), ERROR))?;
+    // The translator that makes a pass is the revision's own tools/translate-ab.
+    let mut engines = Vec::new();
+    for (r, given) in [(&base_rev, &o.base_exe), (&head_rev, &o.head_exe)] {
+        let digest = key::engine_digest(&GitTree {
+            repo: &repo,
+            rev: &r.hash,
+        });
+        match digest {
+            Some(d) => engines.push(d),
+            None if given.is_some() => engines.push(String::new()),
+            None => {
+                return fail(
+                    format!(
+                        "{} has no tools/translate-ab: base the branch on a newer main",
+                        r.label
+                    ),
+                    ERROR,
+                );
+            }
+        }
+    }
+    let mut exes = Exes {
+        builder: Builder {
+            repo: &repo,
+            work: &work,
+        },
+        cache_root: cache_root.as_deref(),
+        revs: [&base_rev, &head_rev],
+        keys: [&keys[0], &keys[1]],
+        engines: [&engines[0], &engines[1]],
+        given: [o.base_exe.as_ref(), o.head_exe.as_ref()],
+        built: [None, None],
+    };
+
+    let mut slower = false;
+    for &host in &o.hosts {
+        let spec = |exe: &Path, only: Option<PathBuf>, jobs: Option<usize>| RunSpec {
+            exe: exe.to_owned(),
+            paths: paths.clone(),
+            host,
+            jobs,
+            only,
+        };
+        // A side's full pass: from the cache, else run (and kept). A pass of a given
+        // executable is not cached: nothing says what it was built from.
+        let mut full_pass = |i: usize, cleanup: &mut Cleanup| -> Result<(Pass, bool), Failure> {
+            let rev = [&base_rev, &head_rev][i];
+            let entry = cache_root
+                .as_deref()
+                .filter(|_| [o.base_exe.as_ref(), o.head_exe.as_ref()][i].is_none())
+                .map(|root| {
+                    Entry::new(
+                        root,
+                        "pass",
+                        cache::key_text(&KeyParts {
+                            translation: keys[i].clone(),
+                            host: host.name().to_owned(),
+                            env: inherited_env(),
+                            inputs: inputs.clone(),
+                            jobs: o.jobs,
+                            engine: engines[i].clone(),
+                        }),
+                    )
+                });
+            let kept = entry
+                .as_ref()
+                .and_then(|e| e.file("pass.txt"))
+                .and_then(|f| std::fs::read_to_string(f).ok())
+                .and_then(|text| cache::decode(&text).ok());
+            if let Some(pass) = kept {
+                eprintln!("translate-ab: full pass of {} from the cache", rev.label);
+                return Ok((pass, true));
+            }
+            let exe = exes.get(i, cleanup)?;
+            eprintln!("translate-ab: full pass of {} ({})", rev.label, host.name());
+            let (wall_us, listing) =
+                execute(&command::translate_invocation(&spec(&exe, None, o.jobs)))?;
+            let pass = Pass { wall_us, listing };
+            if let Some(entry) = &entry {
+                let text = cache::encode(&pass);
+                if let Err(e) = entry.put("pass.txt", |tmp| std::fs::write(tmp, text)) {
+                    eprintln!("translate-ab: cannot keep the pass: {e}");
+                }
+            }
+            Ok((pass, false))
+        };
+        let (base_pass, base_cached) = full_pass(0, &mut cleanup)?;
+        let (head_pass, head_cached) = full_pass(1, &mut cleanup)?;
+
+        let selection = plan::select(
+            &base_pass.listing,
+            &head_pass.listing,
+            &plan::Params {
+                sample: o.sample,
+                seed: o.seed,
+                max_changed: o.max_timed,
+                ..plan::Params::default()
+            },
+        );
+        let mut sides = [
+            Side {
+                rev: base_rev.label.clone(),
+                pass: base_pass,
+                cached: base_cached,
+                runs: Vec::new(),
+            },
+            Side {
+                rev: head_rev.label.clone(),
+                pass: head_pass,
+                cached: head_cached,
+                runs: Vec::new(),
+            },
+        ];
+        let mut onlys = Vec::new();
+        if o.time {
+            for (side, name) in sides.iter().zip(["base", "head"]) {
+                let path = work.join(format!("only-{name}-{}.txt", host.name()));
+                let n = write_only(&path, &side.pass, &selection)?;
+                onlys.push((path, n));
+            }
+        }
+        let mut timed_wall_us = 0;
+        if o.time && onlys.iter().all(|(_, n)| *n > 0) {
+            let order = command::schedule(o.runs);
+            for (n, which) in order.iter().enumerate() {
+                let i = usize::from(*which == command::Side::Head);
+                eprintln!(
+                    "translate-ab: timed run {}/{} of {} ({} programs, {})",
+                    n + 1,
+                    order.len(),
+                    sides[i].rev,
+                    onlys[i].1,
+                    host.name()
+                );
+                let exe = exes.get(i, &mut cleanup)?;
+                let (wall_us, listing) = execute(&command::translate_invocation(&spec(
+                    &exe,
+                    Some(onlys[i].0.clone()),
+                    Some(o.bench_jobs),
+                )))?;
+                timed_wall_us += wall_us;
+                sides[i].runs.push(RunData {
+                    times: listing.times,
+                });
+            }
+        }
+        let [base, head] = sides;
+        let meta = Meta {
+            host: host.describe().to_owned(),
+            jobs: o.jobs,
+            seed: o.seed,
+            bench_jobs: o.bench_jobs,
+            time: o.time,
+            total_wall_us: started.elapsed().as_micros() as u64,
+            timed_wall_us,
+        };
+        println!("{}", report::render(&meta, &base, &head, &selection));
+        if let Some(limit) = o.fail_if_slower
+            && let (Some(b), Some(h)) = report::judged(&base, &head, &selection)
+            && report::slower_than(b, h, limit)
+        {
+            eprintln!(
+                "translate-ab: head is slower than base by {} (limit {}) on host {}: {} vs {} \
+                 for the picked programs",
+                report::fmt_pct(report::pct_tenths(b.median, h.median)),
+                report::fmt_pct(limit),
+                host.name(),
+                report::fmt_duration(h.median),
+                report::fmt_duration(b.median),
+            );
+            slower = true;
+        }
+    }
+    eprintln!(
+        "translate-ab: base {}, head {}; {} in all",
+        base_rev.hash,
+        head_rev.hash,
+        report::fmt_duration(started.elapsed().as_micros() as u64)
+    );
+    Ok(i32::from(slower))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tools_own_files_are_scratch_and_nothing_else() {
+        for name in [
+            "base-larp",
+            "head-larp.exe",
+            "base-translate-native",
+            "head-translate-native.exe",
+            "only-base-nvidia.txt",
+        ] {
+            assert!(is_scratch_file(name), "{name}");
+        }
+        for name in ["base-wt", "head-wt", "target", "notes.txt", "base"] {
+            assert!(!is_scratch_file(name), "{name}");
+        }
+    }
+}
