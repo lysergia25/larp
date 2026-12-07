@@ -462,7 +462,7 @@ mod tests {
             let mut lines = Vec::new();
             for (i, c) in [9u8, 3].into_iter().enumerate().filter(|(i, _)| keep[*i]) {
                 let hash = u64::from_ne_bytes([c; 8]);
-                let label = format!("s.rpf@{i:#x} #{hash:016x} ~0707070707070707 Ps");
+                let label = format!("s.bin@{i:#x} #{hash:016x} ~0707070707070707 Ps");
                 let size = if rule_on == Some(c) { 11 } else { 10 };
                 lines.push(dxil_line(&label, &vec![0; size]));
             }

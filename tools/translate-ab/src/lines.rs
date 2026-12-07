@@ -21,7 +21,7 @@ pub fn dxil_line(label: &str, dxil: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    const LABEL: &str = "shaders.rpf@0x10 a:b #00112233aabbccdd ~deadbeefdeadbeef Cs";
+    const LABEL: &str = "shaders.bin@0x10 a:b #00112233aabbccdd ~deadbeefdeadbeef Cs";
 
     #[test]
     fn the_lines_read_as_documented() {

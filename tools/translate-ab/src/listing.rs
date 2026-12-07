@@ -176,24 +176,22 @@ mod tests {
     #[test]
     fn keys_start_at_the_container_hash() {
         assert_eq!(
-            program_key(
-                "D:\\a b\\shaders.rpf@0x10 water:CS #00112233aabbccdd ~deadbeefdeadbeef Cs"
-            ),
+            program_key("D:\\a b\\shaders.bin@0x10 fx:CS #00112233aabbccdd ~deadbeefdeadbeef Cs"),
             "#00112233aabbccdd ~deadbeefdeadbeef Cs"
         );
         // The path, offset and record name do not matter: the same container on another machine.
         assert_eq!(
-            program_key("/x/s.rpf@0x99 other #00112233aabbccdd ~deadbeefdeadbeef Cs"),
+            program_key("/x/s.bin@0x99 other #00112233aabbccdd ~deadbeefdeadbeef Cs"),
             "#00112233aabbccdd ~deadbeefdeadbeef Cs"
         );
         // Another container with the same code is another program.
         assert_eq!(
-            program_key("/x/s.rpf@0x99 other #ffffffffffffffff ~deadbeefdeadbeef Cs"),
+            program_key("/x/s.bin@0x99 other #ffffffffffffffff ~deadbeefdeadbeef Cs"),
             "#ffffffffffffffff ~deadbeefdeadbeef Cs"
         );
         // A stage that did not get as far as its code hash: the container.
         assert_eq!(
-            program_key("s.rpf@0x20 a b #1111111111111111"),
+            program_key("s.bin@0x20 a b #1111111111111111"),
             "#1111111111111111"
         );
         assert_eq!(program_key("odd"), "odd");
@@ -202,7 +200,7 @@ mod tests {
     #[test]
     fn the_container_is_the_hash_after_the_hash_sign() {
         assert_eq!(
-            container_hash("s.rpf@0x10 water:CS #00112233aabbccdd ~deadbeefdeadbeef Cs").as_deref(),
+            container_hash("s.bin@0x10 fx:CS #00112233aabbccdd ~deadbeefdeadbeef Cs").as_deref(),
             Some("00112233aabbccdd")
         );
         assert_eq!(container_hash("no hash here"), None);
@@ -211,11 +209,11 @@ mod tests {
     #[test]
     fn names_drop_the_path_offset_and_code_hash() {
         assert_eq!(
-            display_name("shaders.rpf@0x10 water:CS #00112233aabbccdd ~deadbeefdeadbeef Cs"),
-            "water:CS #00112233aabbccdd Cs"
+            display_name("shaders.bin@0x10 fx:CS #00112233aabbccdd ~deadbeefdeadbeef Cs"),
+            "fx:CS #00112233aabbccdd Cs"
         );
         assert_eq!(
-            display_name("D:\\a b\\shaders.rpf@0x20 #1111111111111111 ~cafebabecafebabe Ps"),
+            display_name("D:\\a b\\shaders.bin@0x20 #1111111111111111 ~cafebabecafebabe Ps"),
             "#1111111111111111 Ps"
         );
         // Nothing to recognise: as given.
@@ -228,12 +226,12 @@ mod tests {
     const LISTING: &str = "\
 containers   3 (0 duplicates skipped)
 programs     1 translated of 2 (10 IR instructions)
-shaders.rpf@0x10 water:CS #00112233aabbccdd ~deadbeefdeadbeef Cs  time 1234 us pipeline 56 us
-shaders.rpf@0x20 #1111111111111111 ~cafebabecafebabe Ps  time 7 us pipeline 0 us
-shaders.rpf@0x20 #1111111111111111 ~cafebabecafebabe Ps at 0x1f  emit: a lane mask read as data
-shaders.rpf@0x10 water:CS #00112233aabbccdd ~deadbeefdeadbeef Cs  validated
-shaders.rpf@0x10 water:CS #00112233aabbccdd ~deadbeefdeadbeef Cs  dxil 3 B 6437b3ac38465133
-       1  emit: a lane mask read as data  (e.g. shaders.rpf@0x20 ...)
+shaders.bin@0x10 fx:CS #00112233aabbccdd ~deadbeefdeadbeef Cs  time 1234 us pipeline 56 us
+shaders.bin@0x20 #1111111111111111 ~cafebabecafebabe Ps  time 7 us pipeline 0 us
+shaders.bin@0x20 #1111111111111111 ~cafebabecafebabe Ps at 0x1f  emit: a lane mask read as data
+shaders.bin@0x10 fx:CS #00112233aabbccdd ~deadbeefdeadbeef Cs  validated
+shaders.bin@0x10 fx:CS #00112233aabbccdd ~deadbeefdeadbeef Cs  dxil 3 B 6437b3ac38465133
+       1  emit: a lane mask read as data  (e.g. shaders.bin@0x20 ...)
 ";
 
     const WATER: &str = "#00112233aabbccdd ~deadbeefdeadbeef Cs";
@@ -257,7 +255,7 @@ shaders.rpf@0x10 water:CS #00112233aabbccdd ~deadbeefdeadbeef Cs  dxil 3 B 6437b
                 pipeline_us: 0
             }
         );
-        assert_eq!(l.names[WATER], "water:CS #00112233aabbccdd Cs");
+        assert_eq!(l.names[WATER], "fx:CS #00112233aabbccdd Cs");
         assert_eq!(l.containers[WATER], "00112233aabbccdd");
     }
 
@@ -297,7 +295,7 @@ shaders.rpf@0x10 water:CS #00112233aabbccdd ~deadbeefdeadbeef Cs  dxil 3 B 6437b
     #[test]
     fn the_lines_translate_native_prints_read_back() {
         use crate::lines::{dxil_line, time_line};
-        let label = "/g/shaders.rpf@0x10 water:CS #00112233aabbccdd ~deadbeefdeadbeef Ps.1";
+        let label = "/g/shaders.bin@0x10 fx:CS #00112233aabbccdd ~deadbeefdeadbeef Ps.1";
         let text = format!(
             "programs     1 translated of 1 (5 IR instructions)
 {}
@@ -323,7 +321,7 @@ shaders.rpf@0x10 water:CS #00112233aabbccdd ~deadbeefdeadbeef Cs  dxil 3 B 6437b
             }
         );
         assert_eq!(l.containers[key], "00112233aabbccdd");
-        assert_eq!(l.names[key], "water:CS #00112233aabbccdd Ps.1");
+        assert_eq!(l.names[key], "fx:CS #00112233aabbccdd Ps.1");
         assert!(l.reasons.is_empty());
     }
 

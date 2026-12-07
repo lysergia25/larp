@@ -975,7 +975,7 @@ mod tests {
     fn the_key_changes_with_a_files_bytes_alone() {
         let dir = std::env::temp_dir().join(format!("translate-ab-bytes-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("shaders.rpf");
+        let file = dir.join("shaders.bin");
         std::fs::write(&file, b"aaaa").unwrap();
         let key = || {
             cache::key_text(&KeyParts {

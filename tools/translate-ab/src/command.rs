@@ -261,7 +261,7 @@ mod tests {
     fn spec() -> RunSpec {
         RunSpec {
             exe: "/w/translate-native".into(),
-            paths: vec!["/g/shaders.rpf".into()],
+            paths: vec!["/g/shaders.bin".into()],
             host: Host::Amd,
             jobs: None,
             only: None,
@@ -283,7 +283,7 @@ mod tests {
     fn a_plain_run_lists_programs() {
         let i = translate_invocation(&spec());
         assert_eq!(i.program, "/w/translate-native");
-        assert_eq!(i.args, ["--list", "/g/shaders.rpf"]);
+        assert_eq!(i.args, ["--list", "/g/shaders.bin"]);
         // No lane cap: the variable is not set, and not inherited either.
         assert_eq!(env(&i, "LARP_HOST_MAX_WAVE"), None);
         assert!(i.unset.contains(&"LARP_HOST_MAX_WAVE".to_owned()));
@@ -304,7 +304,7 @@ mod tests {
                 "4",
                 "--only",
                 "/o/only.txt",
-                "/g/shaders.rpf"
+                "/g/shaders.bin"
             ]
         );
         assert_eq!(env(&i, "LARP_HOST_MAX_WAVE").as_deref(), Some("32"));
