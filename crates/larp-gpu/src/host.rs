@@ -3109,7 +3109,8 @@ fn create() -> windows::core::Result<Host> {
             crate::pix::mark_attached();
         }
         let device = create_host_device()?;
-        // Before anything else has a static sampler.
+        // Before anything else has a static sampler (`pipeline::samplers`):
+        // their places in the driver's table are then the same in every run.
         crate::pipeline::samplers::prime(&device);
         crate::tdr::log();
         #[cfg(feature = "aftermath")]

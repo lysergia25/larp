@@ -18,7 +18,11 @@
 //! name ([`places`]): blobs written before this are not read.
 //!
 //! The same idea as Darner's static sampler order (TrustNo1/Darner,
-//! GPL-3.0-or-later) and its Wine version in larpcity/larp #1008.
+//! GPL-3.0-or-later). Under Wine the order is [`wine`]'s instead
+//! (larpcity/larp #1008): vkd3d-proton's driver gives the places when a
+//! pipeline is compiled, not when a root signature is made, and the order is
+//! a list kept beside the blobs rather than [`TITLE`]. There [`places`] is
+//! empty: blob names are as without this module.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -26,6 +30,8 @@ use larp_shader::emit::StaticSampler;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+
+mod wine;
 
 /// Filter, the three address modes, LOD bias (bits), anisotropy, comparison,
 /// border, least and greatest LOD (bits).
@@ -74,10 +80,15 @@ unsafe impl Send for Made {}
 /// Set by [`prime`] where the order matters (NVIDIA, native Windows).
 static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
 
-/// Makes the title's samplers in their order. Called right after the device
-/// is made, before anything else has a static sampler.
+/// Makes the title's samplers in their order, under Wine [`wine`]'s list's.
+/// Called right after the device is made, before anything else has a static
+/// sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
-    if crate::host::on_wine() || !nvidia(device) {
+    if crate::host::on_wine() {
+        wine::prime(device);
+        return;
+    }
+    if !nvidia(device) {
         return;
     }
     let mut roots = Vec::with_capacity(TITLE.len());
@@ -155,6 +166,13 @@ pub(crate) fn identity() -> &'static [u8] {
     } else {
         b"this run's places"
     }
+}
+
+/// A pipeline with these static samplers is about to be made: under Wine,
+/// those not made yet in this process are made now ([`wine::know`]).
+/// Nothing elsewhere.
+pub(crate) fn know(device: &ID3D12Device, samplers: &[StaticSampler]) {
+    wine::know(device, samplers);
 }
 
 /// A number of this run's own.
