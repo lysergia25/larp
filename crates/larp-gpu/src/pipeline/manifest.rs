@@ -515,6 +515,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// (`view_title_limit`), whether the host runs waves of 32
 /// (`host_uses_wave32`), the host's float lowering mode
 /// (`host_float_bits`), whether the host is NVIDIA's (`host_nvidia`),
+/// whether point samples are read as texel loads (`host_point_loads`),
 /// every switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
@@ -544,6 +545,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     if larp_shader::emit::ps_keep_waterfall_enabled() {
         hash.update(b"ps_keep_waterfall");
     }
+    hash.update(&[u8::from(larp_shader::emit::host_point_loads())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {

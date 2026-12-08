@@ -4882,10 +4882,13 @@ thread_local! {
 }
 
 /// Whether the host reads a 2D sample at level 0 through a point, clamp immediate sampler as
-/// the texel load it amounts to ([`point_load_sampler`]). The Linux/Proton path does: there,
-/// under vkd3d-proton's descriptor heap path, such a sample of the R9G9B9E5 lighting
-/// `05a8a301c0003780` reads sometimes returned garbage in red (green and blue right) and lit
-/// wet surfaces red; the same texel loaded did not. Known once the host is made.
+/// the texel load it amounts to ([`point_load_sampler`]). The Linux/Proton path on NVIDIA
+/// does: there, under vkd3d-proton's descriptor heap path, such a sample of the R9G9B9E5
+/// lighting `05a8a301c0003780` reads sometimes returned garbage in red (green and blue right)
+/// and lit wet surfaces red; the same texel loaded did not (`OpImageFetch` in place of the
+/// sample in that shader's SPIR-V). Whether vkd3d-proton or the driver is at fault is not
+/// known; this is a workaround, to be removed once that sample reads right with it off on the
+/// heap path. Known once the host is made.
 pub fn set_host_point_loads(on: bool) {
     HOST_POINT_LOADS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -17428,7 +17431,8 @@ impl<'a> Lower<'a> {
                 })
             };
             // A 2D sample at level 0 through a point, clamp immediate sampler, read as the texel
-            // load it amounts to on hosts that ask for that ([`host_point_loads`]).
+            // load it amounts to on hosts that ask for that ([`host_point_loads`]). Kind 2 is a
+            // plain 2D view (2D arrays are kind 7), so the load takes no slice.
             let point_load = op == 62
                 && host_point_loads()
                 && kind == 2

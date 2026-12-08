@@ -3438,6 +3438,23 @@ fn headless_adapters_are_named_by_their_description() {
     assert_ne!(identity.adapter, other_identity.adapter);
 }
 
+/// Whether point samples are read as texel loads (`larp_shader::emit::set_host_point_loads`):
+/// under Wine on NVIDIA (`VendorId == 0x10de`) only, the one place the broken read was seen.
+/// AMD/RADV and Intel under Proton keep the sample until a run there shows the same.
+fn point_loads_wanted(wine: bool, vendor: u32) -> bool {
+    wine && vendor == 0x10de
+}
+
+#[cfg(test)]
+#[test]
+fn point_loads_only_under_wine_on_nvidia() {
+    assert!(point_loads_wanted(true, 0x10de));
+    assert!(!point_loads_wanted(false, 0x10de));
+    assert!(!point_loads_wanted(true, 0x1002));
+    assert!(!point_loads_wanted(true, 0x8086));
+    assert!(!point_loads_wanted(true, 0));
+}
+
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -3551,11 +3568,6 @@ fn create() -> windows::core::Result<Host> {
             );
             larp_shader::emit::set_host_max_wave(effective_wave);
         }
-        // Under Wine (vkd3d-proton) a 2D sample at level 0 through a point, clamp immediate
-        // sampler is read as the texel load it amounts to (`set_host_point_loads`).
-        let point_loads = on_wine();
-        larp_shader::emit::set_host_point_loads(point_loads);
-        tracing::info!(on = point_loads, "host device: point samples read as texel loads");
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -3688,6 +3700,14 @@ fn create() -> windows::core::Result<Host> {
         };
         tracing::info!(uma, cache_coherent_uma, source = uma_source, "host device: memory architecture");
         say_card(adapter.as_ref());
+        // Under Wine (vkd3d-proton) on NVIDIA a 2D sample at level 0 through a point, clamp
+        // immediate sampler is read as the texel load it amounts to (`set_host_point_loads`).
+        let vendor = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map_or(0, |d| d.VendorId);
+        let point_loads = point_loads_wanted(!native, vendor);
+        larp_shader::emit::set_host_point_loads(point_loads);
+        if !native {
+            tracing::info!(on = point_loads, "host device: point samples read as texel loads");
+        }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
