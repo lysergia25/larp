@@ -35,6 +35,20 @@ pub(crate) fn opt_copy_batch() -> bool {
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
+/// Whether a submission sends its copy-queue uploads and signals the copy
+/// fence before its texture uploads (`LARP_EARLY_UPLOADS`), so the copy
+/// queue runs while the texture uploads are recorded. `0` / `off` sends the
+/// texture uploads first, as before.
+#[inline]
+pub(crate) fn early_uploads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_EARLY_UPLOADS",
+        "copy-queue uploads before texture uploads",
+    )
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
