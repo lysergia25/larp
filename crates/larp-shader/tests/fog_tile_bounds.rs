@@ -166,3 +166,105 @@ fn largest_fog_grid_keeps_both_lists_addressable() {
     assert_eq!(stride, 4_194_304);
     assert_eq!(stride.checked_add(stride - 1), Some(8_388_607));
 }
+
+/// A stretch of a program's code that `emit::by_hash` replaces, as its data file writes it:
+/// a copy of `by_hash::Code`, which a test file cannot reach. A field `code.rs` sets and
+/// this copy lacks fails to compile.
+struct Code {
+    len: usize,
+    fnv: u64,
+    from: usize,
+    to: usize,
+    words: &'static [u32],
+    every_host: bool,
+}
+
+const DEFRAG_SCAN: &[u32] = include!("../src/emit/by_hash/defrag_scan.rs");
+const CODE: &[Code] = include!("../src/emit/by_hash/code.rs");
+
+/// The fog classifier's stretches: its code by length and FNV-1a.
+fn fog_stretches() -> Vec<&'static Code> {
+    CODE.iter()
+        .filter(|c| c.len == 2240 && c.fnv == 0x344d_95a2_00f6_26b7)
+        .collect()
+}
+
+/// The program's exit after its last barrier, which every skip of the append goes to.
+const EXIT: usize = 0x7b4;
+
+/// What the code from `from` to [`EXIT`] decodes to with `words` at `from` and `s_endpgm`
+/// after them: the offset and name of each instruction reached from `from`.
+fn reached(from: usize, words: &[u32]) -> Vec<(usize, &'static str)> {
+    let mut code = vec![0xbf81_0000_u32; (EXIT - from) / 4 + 1];
+    code[..words.len()].copy_from_slice(words);
+    let bytes: Vec<_> = code.into_iter().flat_map(u32::to_le_bytes).collect();
+    let ins = gfx10::decode(&bytes).unwrap();
+    ins.iter()
+        .map(|i| (from + i.offset, i.name().unwrap_or("?")))
+        .collect()
+}
+
+#[test]
+fn fog_stretches_fill_their_spans_on_every_host() {
+    let spans: Vec<_> = fog_stretches()
+        .iter()
+        .map(|c| (c.from, c.to, c.words.len()))
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            (0x708, 0x718, 4),
+            (0x750, 0x75c, 3),
+            (0x76c, 0x780, 5),
+            (0x798, 0x79c, 1)
+        ]
+    );
+    assert!(fog_stretches().iter().all(|c| c.every_host));
+}
+
+#[test]
+fn both_fog_skips_go_to_the_exit() {
+    let s = fog_stretches();
+    // The skip of a group with no lane left, then the bounds check's skip.
+    let first = reached(s[0].from, s[0].words);
+    assert_eq!(first[0], (0x708, "s_cbranch_execz"));
+    assert_eq!(first.last(), Some(&(EXIT, "s_endpgm")));
+    let second = reached(s[1].from, s[1].words);
+    assert_eq!(second[2], (0x758, "s_cbranch_execz"));
+    assert_eq!(second.last(), Some(&(EXIT, "s_endpgm")));
+}
+
+/// The stretches as the code they make, in place, with `s_nop` around them: every word's
+/// operands, not only its name (a wrong stride or register reads as another instruction).
+#[test]
+fn fog_stretches_are_the_bounds_check_in_place() {
+    const S_NOP: u32 = 0xbf80_0000;
+    let mut code = vec![S_NOP; EXIT / 4 + 1];
+    code[EXIT / 4] = 0xbf81_0000; // s_endpgm
+    for c in fog_stretches() {
+        code[c.from / 4..c.to / 4].copy_from_slice(c.words);
+    }
+    let bytes: Vec<_> = code.into_iter().flat_map(u32::to_le_bytes).collect();
+    let made: Vec<String> = gfx10::decode(&bytes)
+        .unwrap()
+        .iter()
+        .filter(|i| i.name() != Some("s_nop"))
+        .map(|i| format!("{:#06x} {}", i.offset, i.text(false)))
+        .collect();
+    assert_eq!(
+        made,
+        [
+            "0x0708 s_cbranch_execz label_07B4",
+            "0x070c s_buffer_load_dwordx2 s[12:13], s[48:51], 0x000b90",
+            "0x0714 s_waitcnt lgkmcnt(0)",
+            "0x0750 v_cmpx_gt_u32 exec_lo, s12, v0",
+            "0x0754 v_cmpx_gt_u32 exec_lo, s13, v5",
+            "0x0758 s_cbranch_execz label_07B4",
+            "0x076c v_cndmask_b32 v2, 1, 0, s4",
+            "0x0774 v_lshl_or_b32 v0, v0, 16, v5",
+            "0x077c v_mov_b32 v1, 0",
+            "0x0798 s_mul_i32 s4, s12, s13",
+            "0x07b4 s_endpgm",
+        ]
+    );
+}
