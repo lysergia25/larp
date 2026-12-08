@@ -8,6 +8,7 @@
 #   release     build, package, upload the zip as an artifact, publish
 #   build-only  build, package, upload the zip as an artifact
 #   local       published from elsewhere: nothing to do
+# Re-run with debug logging to trace the publish script's commands.
 name: Fork release
 
 on:
@@ -35,14 +36,9 @@ jobs:
 
       - name: Check the release inputs
         id: check
+        env:
+          PUBLISH_TRACE: ${{ runner.debug }}
         run: .github/fork-release/publish-play.sh --ci --out "$RUNNER_TEMP/publish" check
-
-      - name: Free disk space
-        if: steps.check.outputs.mode != 'local'
-        run: |
-          df -h /
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
 
       - name: Install Nix
         if: steps.check.outputs.mode != 'local'
@@ -69,10 +65,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PUBLISH_GH: gh
+          PUBLISH_TRACE: ${{ runner.debug }}
         run: .github/fork-release/publish-play.sh --ci --out "$RUNNER_TEMP/publish" package
 
       - name: Write the release notes
         if: steps.check.outputs.mode != 'local'
+        env:
+          PUBLISH_TRACE: ${{ runner.debug }}
         run: .github/fork-release/publish-play.sh --ci --out "$RUNNER_TEMP/publish" notes
 
       - name: Upload the zip and notes
@@ -90,4 +89,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PUBLISH_GH: gh
+          PUBLISH_TRACE: ${{ runner.debug }}
         run: .github/fork-release/publish-play.sh --ci --out "$RUNNER_TEMP/publish" --publish release
