@@ -49,6 +49,10 @@ jobs:
       # flake is read from a copy: the checkout is shallow.
       - name: Build larp.exe
         if: steps.check.outputs.mode != 'local'
+        # The devShell's value (from nixpkgs' setup): lld-link stamps it as
+        # the PE timestamp, so two builds of one tree give the same exe.
+        env:
+          SOURCE_DATE_EPOCH: 315532800
         run: |
           start=$(date +%s)
           flake="$RUNNER_TEMP/flake" && mkdir -p "$flake" && cp flake.nix flake.lock "$flake/"
