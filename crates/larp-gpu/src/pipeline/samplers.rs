@@ -114,6 +114,9 @@ pub(crate) fn prime(device: &ID3D12Device) {
 /// name: a later run never reads the blob. Call before the root signature is
 /// made.
 pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u8> {
+    if let Some(name) = wine::places(samplers) {
+        return name;
+    }
     let Some(made) = MADE.get().filter(|_| !samplers.is_empty()) else {
         return Vec::new();
     };

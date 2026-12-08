@@ -73,6 +73,9 @@ static SEEN: RwLock<Option<HashSet<Words>>> = RwLock::new(None);
 
 struct Made {
     known: HashSet<Words>,
+    /// The samplers made, in the order the driver was given them: a
+    /// sampler's place.
+    order: Vec<Words>,
     /// Root signatures and pipelines that sample through them: kept, so
     /// that the driver keeps their places.
     kept: Vec<ID3D12RootSignature>,
@@ -150,11 +153,13 @@ fn make(device: &ID3D12Device, given: &[Words], add: bool) -> (usize, usize) {
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let made = made.get_or_insert_with(|| Made {
         known: HashSet::new(),
+        order: Vec::new(),
         kept: Vec::new(),
         pipelines: Vec::new(),
     });
     let new = fresh(&mut made.known, given);
     for w in &new {
+        made.order.push(*w);
         match pipeline_with(device, w) {
             Ok((root, pipeline)) => {
                 made.kept.push(root);
@@ -229,6 +234,36 @@ fn listed(text: &str) -> Vec<Words> {
 /// added to `known`.
 fn fresh(known: &mut HashSet<Words>, given: &[Words]) -> Vec<Words> {
     given.iter().copied().filter(|w| known.insert(*w)).collect()
+}
+
+/// Part of the name of every blob with static samplers under Wine
+/// ([`places`]): blobs written before the order was fixed hold other places
+/// and are not read again.
+const GENERATION: u32 = 1;
+
+/// What a blob's name takes for these samplers under Wine with the order
+/// fixed: a tag, [`GENERATION`] and each sampler's place in this process
+/// (its line in the list). `None` elsewhere. Call after [`know`].
+pub(crate) fn places(samplers: &[StaticSampler]) -> Option<Vec<u8>> {
+    if samplers.is_empty() || !on() {
+        return None;
+    }
+    let made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let order = made.as_ref().map_or(&[][..], |m| &m.order[..]);
+    let given: Vec<Words> = samplers.iter().map(words).collect();
+    Some(places_in(order, &given))
+}
+
+/// [`places`]' name for `given`, each sampler's place being its index in
+/// `order` (`u32::MAX` for one not made).
+fn places_in(order: &[Words], given: &[Words]) -> Vec<u8> {
+    let mut name = b"wine sampler places".to_vec();
+    name.extend(GENERATION.to_le_bytes());
+    for w in given {
+        let place = order.iter().position(|m| m == w).map_or(u32::MAX, |p| p as u32);
+        name.extend(place.to_le_bytes());
+    }
+    name
 }
 
 /// Appends `text` to the list, on a line of its own.
@@ -502,6 +537,20 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             format!("{}\n{}\n", line(&w(1)), line(&w(2)))
         );
+    }
+
+    #[test]
+    fn a_blob_name_holds_each_samplers_place_in_this_process() {
+        let given = [w(2), w(1)];
+        let one = places_in(&[w(1), w(2)], &given);
+        // The same samplers in another order in the driver: another name,
+        // so a blob from a run with other places is not read.
+        assert_ne!(one, places_in(&[w(2), w(1)], &given));
+        assert_eq!(one, places_in(&[w(1), w(2), w(3)], &given));
+        let tail: Vec<u8> = [1u32, 0].iter().flat_map(|p| p.to_le_bytes()).collect();
+        assert!(one.ends_with(&tail));
+        // A sampler not made: a place no made one has.
+        assert!(places_in(&[w(1)], &[w(2)]).ends_with(&u32::MAX.to_le_bytes()));
     }
 
     #[test]
