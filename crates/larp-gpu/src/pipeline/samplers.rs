@@ -32,6 +32,16 @@
 //! the next start on, unless a listed sampler was refused this start (the
 //! order then ends before that one, and nothing is added after it).
 //!
+//! On native Windows a [`GENERATION`] is part of the names too ([`tag`]):
+//! blobs with static samplers written there before it (larp 1.2.2 to
+//! 1.2.6-rc.1, whose names had none) are not read, and their pipelines are
+//! compiled again, once, in the same order and places. Only larp's own blob
+//! names change: the serialized root signatures stay byte for byte the same,
+//! so the driver's own shader cache still serves what it holds. Pipelines
+//! without static samplers and other GPUs on native Windows are as before,
+//! and the names under Wine take no generation: their places are new with
+//! the order there, so there is nothing to pass over.
+//!
 //! The layer's own static samplers (`crate::sharpen`, `crate::mvfg`,
 //! `crate::planes`) are made after [`prime`] and never named by place: they
 //! come after the ordered ones and move none of them.
@@ -314,7 +324,13 @@ pub(crate) fn places(device: &ID3D12Device, stages: &[&[StaticSampler]]) -> Plac
     // `made` is the place the driver gives it, and the list has one writer
     // in this process.
     let mut made = order.made.lock().unwrap_or_else(|e| e.into_inner());
-    let named = name_places(&order.every_run, &mut made.samplers, &stages, run());
+    let named = name_places(
+        &tag(order.method),
+        &order.every_run,
+        &mut made.samplers,
+        &stages,
+        run(),
+    );
     let mut accepted = Vec::new();
     for w in &named.met {
         match made.make(device, w, order.method) {
@@ -361,6 +377,25 @@ fn unlisted(accepted: &[Words], read: &[Words]) -> Vec<Words> {
         .collect()
 }
 
+/// Part of the name of every blob with static samplers on native Windows
+/// NVIDIA ([`tag`]). Bumped when a release must pass over the blobs with static
+/// samplers written before it there, without touching the serialized root
+/// signatures or the driver's own shader cache. The old blobs stay on disk
+/// under names no longer asked for.
+const GENERATION: u32 = 1;
+
+/// The tag before each stage's places ([`name_places`]). On native Windows
+/// it holds the [`GENERATION`], so blobs written before it are passed over
+/// once; under Wine the places are new with the order, so there is nothing
+/// to pass over.
+fn tag(method: Method) -> Vec<u8> {
+    let mut tag = b"sampler places".to_vec();
+    if method == Method::RootSignature {
+        tag.extend(GENERATION.to_le_bytes());
+    }
+    tag
+}
+
 /// What [`name_places`] gives.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Named {
@@ -373,10 +408,11 @@ struct Named {
     met: Vec<Words>,
 }
 
-/// [`places`]' name for `stages`: per stage with samplers a tag, then each
-/// sampler's place in `made` (the samplers made, by place), and `run` after
-/// a place [`every_run`]'s order does not give it.
+/// [`places`]' name for `stages`: per stage with samplers `tag` ([`tag`]),
+/// then each sampler's place in `made` (the samplers made, by place), and
+/// `run` after a place [`every_run`]'s order does not give it.
 fn name_places(
+    tag: &[u8],
     every_run: &[Words],
     made: &mut Vec<Words>,
     stages: &[Vec<Words>],
@@ -384,7 +420,7 @@ fn name_places(
 ) -> Named {
     let mut named = Named::default();
     for stage in stages.iter().filter(|s| !s.is_empty()) {
-        named.bytes.extend(b"sampler places");
+        named.bytes.extend(tag);
         for w in stage {
             let place = made.iter().position(|m| m == w).unwrap_or_else(|| {
                 made.push(*w);
@@ -672,10 +708,18 @@ mod tests {
 
     const RUN: u128 = 0x1234_5678_9abc_def0_0fed_cba9_8765_4321;
 
-    /// The name bytes of one stage's samplers at `places`, with [`RUN`]
-    /// after those flagged.
+    /// The tag of a stage's places under Wine ([`tag`]).
+    const TAG: &[u8] = b"sampler places";
+
+    /// The name bytes of one stage's samplers at `places` under Wine, with
+    /// [`RUN`] after those flagged.
     fn expected(places: &[(u32, bool)]) -> Vec<u8> {
-        let mut name = b"sampler places".to_vec();
+        tagged(TAG, places)
+    }
+
+    /// [`expected`] with the tag `tag`.
+    fn tagged(tag: &[u8], places: &[(u32, bool)]) -> Vec<u8> {
+        let mut name = tag.to_vec();
         for &(place, own) in places {
             name.extend(place.to_le_bytes());
             if own {
@@ -683,6 +727,132 @@ mod tests {
             }
         }
         name
+    }
+
+    /// Only native Windows names take the [`GENERATION`]; under Wine the
+    /// tag stays the one the names have had since the order.
+    #[test]
+    fn only_native_names_take_the_generation() {
+        assert_eq!(tag(Method::Pipeline), TAG);
+        assert_eq!(
+            tag(Method::RootSignature),
+            [TAG, &GENERATION.to_le_bytes()].concat()
+        );
+    }
+
+    /// On native Windows a blob written by larp 1.2.2 to 1.2.6-rc.1 was
+    /// named by `"sampler places"` and the places alone. With the
+    /// [`GENERATION`] after the tag, the same root signature names another
+    /// blob, so those are never read; a blob with no static samplers keeps
+    /// its name. (The old bytes cannot come back either: under one root
+    /// signature the sampler count is the same, so the new bytes are 4
+    /// longer for every stage with samplers than old ones without a run's
+    /// number, and those with one were never read.)
+    #[test]
+    fn generation_passes_over_earlier_blobs() {
+        let root = b"a serialized root signature".as_slice();
+        let named = |places: Vec<u8>| {
+            super::super::blobs::name("compute", root, &Places::of(places), &[b"code"], "")
+        };
+        let native = every_run(&[]);
+        let native_tag = tag(Method::RootSignature);
+        let name = |stages: &[Vec<Words>]| {
+            name_places(&native_tag, &native, &mut native.clone(), stages, RUN).bytes
+        };
+        for place in [0u32, 1, 7, 24] {
+            let before = [TAG, &place.to_le_bytes()].concat();
+            let now = name(&[vec![TITLE[place as usize]]]);
+            assert_eq!(
+                now,
+                [TAG, &GENERATION.to_le_bytes(), &place.to_le_bytes()].concat()
+            );
+            assert_ne!(now, before);
+            assert_ne!(named(now), named(before));
+        }
+        let two = name(&[vec![TITLE[3], TITLE[5]]]);
+        assert_ne!(
+            two,
+            [TAG, &3u32.to_le_bytes(), &5u32.to_le_bytes()].concat()
+        );
+        assert_eq!(name(&[vec![other(1)]]).len(), 14 + 4 + 4 + 16);
+        assert!(name(&[vec![]]).is_empty());
+        assert_eq!(
+            named(name(&[vec![]])),
+            super::super::blobs::name("compute", root, &Places::none(), &[b"code"], "")
+        );
+    }
+
+    /// The native names, generation and all: per stage with samplers the
+    /// tag with the [`GENERATION`], then each place, with this run's number
+    /// after one not in [`TITLE`]. A blob's name hashes the root signature
+    /// and these bytes as one part, the same as the root signature followed
+    /// by them.
+    #[test]
+    fn native_names_hold_the_generation_per_stage() {
+        let native = every_run(&[]);
+        let native_tag = [TAG, &GENERATION.to_le_bytes()].concat();
+        let mut made = native.clone();
+        let stages = [vec![TITLE[2], other(1)], vec![], vec![TITLE[0]]];
+        let named = name_places(
+            &tag(Method::RootSignature),
+            &native,
+            &mut made,
+            &stages,
+            RUN,
+        );
+        let place = TITLE.len() as u32;
+        assert_eq!(
+            named.bytes,
+            [
+                tagged(&native_tag, &[(2, false), (place, true)]),
+                tagged(&native_tag, &[(0, false)])
+            ]
+            .concat()
+        );
+        assert!(named.run_own);
+        assert_eq!(named.met, [other(1)]);
+        let root = b"a serialized root signature".as_slice();
+        assert_eq!(
+            super::super::blobs::name(
+                "compute",
+                root,
+                &Places::of(named.bytes.clone()),
+                &[b"code"],
+                ""
+            ),
+            super::super::blobs::name(
+                "compute",
+                &[root, &named.bytes].concat(),
+                &Places::none(),
+                &[b"code"],
+                ""
+            )
+        );
+    }
+
+    /// The Wine names, through the tag [`places`] gives them: per stage with
+    /// samplers the tag alone, then each place, with this run's number after
+    /// one not in the order.
+    #[test]
+    fn wine_names_hold_no_generation() {
+        let wine = every_run(&[other(1)]);
+        let stages = [vec![other(1), other(2)], vec![], vec![TITLE[0]]];
+        let named = name_places(
+            &tag(Method::Pipeline),
+            &wine,
+            &mut wine.clone(),
+            &stages,
+            RUN,
+        );
+        let place = TITLE.len() as u32;
+        assert_eq!(
+            named.bytes,
+            [
+                expected(&[(place, false), (place + 1, true)]),
+                expected(&[(0, false)])
+            ]
+            .concat()
+        );
     }
 
     #[test]
@@ -705,8 +875,8 @@ mod tests {
         let wine = every_run(&[other(1), other(2)]);
         for (i, w) in TITLE.iter().enumerate() {
             let stages = [vec![*w]];
-            let without = name_places(&native, &mut native.clone(), &stages, RUN);
-            let with = name_places(&wine, &mut wine.clone(), &stages, RUN);
+            let without = name_places(TAG, &native, &mut native.clone(), &stages, RUN);
+            let with = name_places(TAG, &wine, &mut wine.clone(), &stages, RUN);
             assert_eq!(without, with, "{i}");
             assert_eq!(without.bytes, expected(&[(i as u32, false)]));
             assert!(!without.run_own && without.met.is_empty());
@@ -716,7 +886,13 @@ mod tests {
     #[test]
     fn a_listed_sampler_has_its_place_from_the_start_of_every_run() {
         let order = every_run(&[other(1), other(2)]);
-        let named = name_places(&order, &mut order.clone(), &[vec![other(2), TITLE[4]]], RUN);
+        let named = name_places(
+            TAG,
+            &order,
+            &mut order.clone(),
+            &[vec![other(2), TITLE[4]]],
+            RUN,
+        );
         assert_eq!(
             named.bytes,
             expected(&[(TITLE.len() as u32 + 1, false), (4, false)])
@@ -729,7 +905,7 @@ mod tests {
         let order = every_run(&[]);
         let mut made = order.clone();
         let stages = [vec![TITLE[1], other(7)], vec![other(7)]];
-        let named = name_places(&order, &mut made, &stages, RUN);
+        let named = name_places(TAG, &order, &mut made, &stages, RUN);
         let place = TITLE.len() as u32;
         assert_eq!(
             named.bytes,
@@ -743,8 +919,10 @@ mod tests {
         assert_eq!(named.met, [other(7)], "made once");
         assert_eq!(made.len(), TITLE.len() + 1);
         // Made now: met no more, still this run's own.
-        let again = name_places(&order, &mut made, &[vec![other(7)]], RUN);
+        let again = name_places(TAG, &order, &mut made, &[vec![other(7)]], RUN);
         assert!(again.run_own && again.met.is_empty());
+        assert_eq!(again.bytes, expected(&[(place, true)]));
+        assert_eq!(made.len(), TITLE.len() + 1);
     }
 
     /// After a refusal on native Windows [`prime`] keeps no order: every
@@ -753,8 +931,15 @@ mod tests {
     fn after_a_native_refusal_places_are_this_runs_own() {
         assert_eq!(refused(Method::RootSignature, 0), Refused::RunOwn);
         assert_eq!(refused(Method::RootSignature, TITLE.len()), Refused::RunOwn);
-        let named = name_places(&[], &mut Vec::new(), &[vec![TITLE[3], TITLE[1]]], RUN);
-        assert_eq!(named.bytes, expected(&[(0, true), (1, true)]));
+        let native_tag = tag(Method::RootSignature);
+        let named = name_places(
+            &native_tag,
+            &[],
+            &mut Vec::new(),
+            &[vec![TITLE[3], TITLE[1]]],
+            RUN,
+        );
+        assert_eq!(named.bytes, tagged(&native_tag, &[(0, true), (1, true)]));
         assert_eq!(named.met, [TITLE[3], TITLE[1]]);
     }
 
@@ -778,6 +963,7 @@ mod tests {
         assert_ne!(prefix.identity, identity_of(&read));
         assert!(!prefix.listing, "nothing listed behind a refused one");
         let named = name_places(
+            TAG,
             &prefix.every_run,
             &mut prefix.every_run.clone(),
             &[vec![TITLE[4], other(1), other(2)]],
@@ -822,6 +1008,7 @@ mod tests {
     fn stages_without_samplers_add_nothing() {
         let order = every_run(&[]);
         let named = name_places(
+            TAG,
             &order,
             &mut order.clone(),
             &[vec![], vec![TITLE[2]], vec![]],
@@ -829,7 +1016,7 @@ mod tests {
         );
         assert_eq!(named.bytes, expected(&[(2, false)]));
         assert_eq!(
-            name_places(&order, &mut order.clone(), &[vec![], vec![]], RUN),
+            name_places(TAG, &order, &mut order.clone(), &[vec![], vec![]], RUN),
             Named::default()
         );
     }
@@ -840,7 +1027,8 @@ mod tests {
     fn a_blob_name_holds_the_places() {
         let order = every_run(&[]);
         let name = |w: Words| {
-            let places = Places(name_places(&order, &mut order.clone(), &[vec![w]], RUN).bytes);
+            let places =
+                Places(name_places(TAG, &order, &mut order.clone(), &[vec![w]], RUN).bytes);
             super::super::blobs::name("compute", b"root", &places, &[b"dxil"], "")
         };
         assert_ne!(name(TITLE[0]), name(TITLE[1]));
@@ -911,18 +1099,24 @@ mod tests {
         // No pipeline cache folder here: no list, the title's order alone.
         assert_eq!(identity(), b"title places");
         let _ = take_run_own();
+        // Under Wine the tag the names have had since the order, on native
+        // Windows the generation after it.
+        let tag = match ORDER.get().expect("primed").method {
+            Method::Pipeline => TAG.to_vec(),
+            Method::RootSignature => [TAG, &GENERATION.to_le_bytes()].concat(),
+        };
         for (i, w) in TITLE.iter().enumerate() {
             let name = places(device, &[&[sampler(w)]]);
             assert_eq!(
                 name.bytes(),
-                [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat()
+                [tag.as_slice(), &(i as u32).to_le_bytes()].concat()
             );
             assert!(!take_run_own(), "a listed sampler's place is every run's");
         }
         let mut other = TITLE[0];
         other[4] = 0.25f32.to_bits();
         let name = places(device, &[&[sampler(&other)]]);
-        assert_eq!(name.bytes().len(), 14 + 4 + 16);
+        assert_eq!(name.bytes().len(), tag.len() + 4 + 16);
         assert!(take_run_own(), "one not listed has this run's own");
         assert!(!take_run_own(), "taken");
         assert_eq!(name.bytes(), places(device, &[&[sampler(&other)]]).bytes());
