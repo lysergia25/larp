@@ -151,17 +151,8 @@ pub fn key_text(k: &KeyParts) -> String {
     out
 }
 
-/// FNV-1a, 64 bits.
-pub fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
-}
-
-/// The folder name of an entry: a digest of the key text.
-pub fn entry_name(key_text: &str) -> String {
-    format!("{:016x}", fnv1a(key_text.as_bytes()))
-}
+#[cfg(test)]
+pub use translate_ab::store::{entry_name, fnv1a};
 
 #[cfg(test)]
 mod tests {

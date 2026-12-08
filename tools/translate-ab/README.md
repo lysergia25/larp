@@ -7,7 +7,10 @@ delta" a `shader` PR needs, for both wave32 (NVIDIA, the default) and wave64 (AM
 it also times the changed programs, against a sample of unchanged ones that shows the noise.
 
 It is a standalone tool (its own `Cargo.toml` and `Cargo.lock`, outside the workspace: CI does not
-build it). It needs your own copy of the game's shader file (never commit it) and a larp checkout
+build it). Its library (`src/lib.rs`) holds what the other A/B tools share with it: running
+children so that Ctrl-C ends them and the tool cleanly, a run's own folder and worktrees, the
+cache of entries by key, and the lock-file check. `tools/pipeline-ab` depends on it with
+`default-features = false`, which builds none of the translator's crates. It needs your own copy of the game's shader file (never commit it) and a larp checkout
 with this directory in both revisions you compare (base it on a recent `main`).
 
 ```sh

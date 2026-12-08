@@ -1,11 +1,16 @@
 //! One comparison, start to end: build both revisions, run them, report.
 //! The decisions are in the other modules; this is the process and file handling around them.
 
-use std::fmt::Display;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+pub use translate_ab::process::Failure;
+use translate_ab::process::{
+    BUILD_FAILED, ERROR, checkpoint, drain, fail, git, interrupt, spawn, wait,
+};
+use translate_ab::store::{Entry, default_cache_dir};
+use translate_ab::work::{self, Cleanup, Revision, resolve, work_dir};
 
 use crate::cache::{self, InputFile, KeyParts, Pass};
 use crate::command::{self, Invocation, Options, RunSpec};
@@ -14,215 +19,6 @@ use crate::listing::{Listing, parse_listing};
 use crate::plan::{self, Selection};
 use crate::report::{self, Meta, RunData, Side};
 
-/// A reason to stop, and the exit status for it.
-pub struct Failure {
-    pub message: String,
-    pub code: i32,
-}
-
-fn fail<T>(message: impl Display, code: i32) -> Result<T, Failure> {
-    Err(Failure {
-        message: message.to_string(),
-        code,
-    })
-}
-
-/// Exit status for a revision that does not build, which `git bisect run` reads as "skip".
-const BUILD_FAILED: i32 = 125;
-const ERROR: i32 = 2;
-/// What a shell reports for a run stopped by Ctrl-C.
-const INTERRUPTED: i32 = 130;
-
-/// Stopping on SIGINT, SIGTERM and SIGHUP without leaving worktrees and children behind: the
-/// handler only says so, and the tool looks at it between steps and while it waits for a child.
-/// A second signal does not wait: it kills the running child's group and exits at once (leaving
-/// the worktrees to `git worktree prune`).
-mod interrupt {
-    use std::process::Child;
-    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-
-    static REQUESTED: AtomicBool = AtomicBool::new(false);
-    /// The process group of the child running now, 0 for none.
-    static CHILD_GROUP: AtomicI32 = AtomicI32::new(0);
-
-    pub fn requested() -> bool {
-        REQUESTED.load(Ordering::SeqCst)
-    }
-
-    #[cfg(test)]
-    pub fn set(on: bool) {
-        REQUESTED.store(on, Ordering::SeqCst);
-    }
-
-    #[cfg(unix)]
-    mod sys {
-        unsafe extern "C" {
-            pub fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
-            pub fn kill(pid: i32, sig: i32) -> i32;
-            pub fn _exit(status: i32) -> !;
-        }
-    }
-
-    #[cfg(unix)]
-    extern "C" fn on_signal(_: i32) {
-        if REQUESTED.swap(true, Ordering::SeqCst) {
-            let group = CHILD_GROUP.load(Ordering::SeqCst);
-            // SAFETY: kill and _exit are async-signal-safe; the group is one this tool made.
-            unsafe {
-                if group > 0 {
-                    sys::kill(-group, 9);
-                }
-                sys::_exit(super::INTERRUPTED)
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    pub fn install() {
-        for signum in [1, 2, 15] {
-            // SAFETY: the handler only touches atomics and makes async-signal-safe calls.
-            unsafe { sys::signal(signum, on_signal) };
-        }
-    }
-
-    #[cfg(not(unix))]
-    pub fn install() {}
-
-    /// `child` is the one a second signal kills, until `forget`.
-    pub fn watch(child: &Child) {
-        CHILD_GROUP.store(child.id() as i32, Ordering::SeqCst);
-    }
-
-    pub fn forget() {
-        CHILD_GROUP.store(0, Ordering::SeqCst);
-    }
-
-    /// Children run in a process group of their own (so Ctrl-C reaches this tool alone, which
-    /// then ends them): kill the whole group, build tools and all.
-    pub fn terminate(child: &mut Child) {
-        #[cfg(unix)]
-        {
-            // SAFETY: plain system call on the group this tool made.
-            unsafe { sys::kill(-(child.id() as i32), 9) };
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
-
-/// Stops between steps once the tool is told to.
-fn checkpoint() -> Result<(), Failure> {
-    if interrupt::requested() {
-        return fail("interrupted", INTERRUPTED);
-    }
-    Ok(())
-}
-
-fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(cmd, 0);
-    let child = cmd.spawn()?;
-    interrupt::watch(&child);
-    Ok(child)
-}
-
-/// Waits for `child`, ending it (and returning the interruption) when this tool is told to stop.
-fn wait(child: &mut Child) -> Result<ExitStatus, Failure> {
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                interrupt::forget();
-                return Ok(status);
-            }
-            Ok(None) => {}
-            Err(e) => return fail(format!("waiting for a command: {e}"), ERROR),
-        }
-        if interrupt::requested() {
-            interrupt::terminate(child);
-            interrupt::forget();
-            return fail("interrupted", INTERRUPTED);
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-fn git(dir: &Path, args: &[&str]) -> Result<String, Failure> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .or_else(|e| fail(format!("cannot run git: {e}"), ERROR))?;
-    if !out.status.success() {
-        return fail(
-            format!(
-                "git {}: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-            ERROR,
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-}
-
-/// A revision: how the report names it, and its commit.
-struct Revision {
-    label: String,
-    hash: String,
-}
-
-/// Removes what a session made, unless asked to keep it.
-struct Cleanup {
-    repo: PathBuf,
-    /// The session's own folder (`work_dir`): removed whole.
-    work: PathBuf,
-    worktrees: Vec<PathBuf>,
-    keep: bool,
-}
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        if self.keep {
-            return;
-        }
-        for wt in &self.worktrees {
-            let _ = Command::new("git")
-                .arg("-C")
-                .arg(&self.repo)
-                .args(["worktree", "remove", "--force"])
-                .arg(wt)
-                .output();
-        }
-        let _ = std::fs::remove_dir_all(&self.work);
-    }
-}
-
-/// The folder a session puts its worktrees, builds and files in. With `--keep` and `--work`,
-/// the given folder itself, so the next such run builds incrementally (nothing is removed).
-/// Otherwise a new folder of this session's own in it (or in the temp folder), which the
-/// cleanup removes whole: what else is in the work folder is never touched.
-fn work_dir(given: Option<&Path>, keep: bool) -> std::io::Result<PathBuf> {
-    let dir = match given {
-        Some(work) if keep => {
-            std::fs::create_dir_all(work)?;
-            work.to_owned()
-        }
-        _ => {
-            let parent = given.map_or_else(std::env::temp_dir, Path::to_owned);
-            std::fs::create_dir_all(&parent)?;
-            let nanos = std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let dir = parent.join(format!("translate-ab-{}-{nanos}", std::process::id()));
-            // Fails if it is there: the folder is this session's alone.
-            std::fs::create_dir(&dir)?;
-            dir
-        }
-    };
-    Ok(dir.canonicalize().unwrap_or(dir))
-}
-
 /// The executable a build leaves in the target folder.
 fn exe_file() -> &'static str {
     if cfg!(windows) {
@@ -230,31 +26,6 @@ fn exe_file() -> &'static str {
     } else {
         "translate-native"
     }
-}
-
-fn resolve(which: &str, rev: &str, repo: &Path) -> Result<Revision, Failure> {
-    let hash = git(
-        repo,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{rev}^{{commit}}"),
-        ],
-    )
-    .or_else(|_| {
-        fail(
-            format!("{which} revision {rev:?} is not a commit here"),
-            ERROR,
-        )
-    })?;
-    let short = &hash[..hash.len().min(10)];
-    let label = if rev.starts_with(short) {
-        rev.to_owned()
-    } else {
-        format!("{rev} ({short})")
-    };
-    Ok(Revision { label, hash })
 }
 
 /// How a revision's `translate-native` is built, from its worktree.
@@ -297,22 +68,7 @@ impl Builder<'_> {
             rev.label,
             worktree.display()
         );
-        if worktree.exists() {
-            git(&worktree, &["checkout", "-q", "--detach", &rev.hash])?;
-        } else {
-            git(
-                self.repo,
-                &[
-                    "worktree",
-                    "add",
-                    "-q",
-                    "--detach",
-                    &worktree.display().to_string(),
-                    &rev.hash,
-                ],
-            )?;
-        }
-        cleanup.worktrees.push(worktree.clone());
+        work::worktree(self.repo, &worktree, &rev.hash, false, cleanup)?;
         checkpoint()?;
         let mut cmd = Command::new("cargo");
         cmd.args(BUILD_ARGS);
@@ -342,19 +98,6 @@ impl Builder<'_> {
         })?;
         Ok(exe)
     }
-}
-
-/// The folder translate-ab keeps its cache in.
-fn default_cache_dir() -> Option<PathBuf> {
-    let var = |n: &str| {
-        std::env::var_os(n)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    var("XDG_CACHE_HOME")
-        .or_else(|| var("HOME").map(|h| h.join(".cache")))
-        .or_else(|| var("LOCALAPPDATA"))
-        .map(|d| d.join("translate-ab"))
 }
 
 /// Every file under the given paths, with a digest of its bytes. Links in folders are followed
@@ -407,96 +150,6 @@ fn inherited_env() -> Vec<(String, String)> {
 
 /// How many entries of each kind (passes, executables) the cache keeps: the ones used last.
 const CACHE_KEEP: usize = 20;
-
-/// A folder of the cache, with the text that says what it is for.
-struct Entry {
-    root: PathBuf,
-    prefix: String,
-    dir: PathBuf,
-    key: String,
-}
-
-impl Entry {
-    fn new(root: &Path, prefix: &str, key: String) -> Entry {
-        Entry {
-            root: root.to_owned(),
-            prefix: prefix.to_owned(),
-            dir: root.join(format!("{prefix}-{}", cache::entry_name(&key))),
-            key,
-        }
-    }
-
-    /// The entry's file, if it is there and the entry is for this key; marks the entry used.
-    fn file(&self, name: &str) -> Option<PathBuf> {
-        let key_file = self.dir.join("key.txt");
-        let stored = std::fs::read_to_string(&key_file).ok()?;
-        let file = self.dir.join(name);
-        let hit = stored == self.key && file.is_file();
-        if hit {
-            let _ = std::fs::File::options()
-                .write(true)
-                .open(&key_file)
-                .and_then(|f| f.set_modified(std::time::SystemTime::now()));
-        }
-        hit.then_some(file)
-    }
-
-    /// Writes the entry's file, under a name of its own until it is whole.
-    fn put(
-        &self,
-        name: &str,
-        write: impl FnOnce(&Path) -> std::io::Result<()>,
-    ) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
-        std::fs::write(self.dir.join("key.txt"), &self.key)?;
-        let tmp = self.dir.join(format!("{name}.partial"));
-        write(&tmp)?;
-        std::fs::rename(tmp, self.dir.join(name))?;
-        trim(&self.root, &self.prefix, CACHE_KEEP);
-        Ok(())
-    }
-}
-
-/// The names of the entries to remove so that `keep` are left: all but the last used.
-fn to_trim(mut entries: Vec<(String, std::time::SystemTime)>, keep: usize) -> Vec<String> {
-    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    entries
-        .into_iter()
-        .skip(keep)
-        .map(|(name, _)| name)
-        .collect()
-}
-
-/// Removes the cache's `prefix` entries beyond the `keep` used last (by their key file's time).
-fn trim(root: &Path, prefix: &str, keep: usize) {
-    let entries = std::fs::read_dir(root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
-            name.strip_prefix(prefix)?.strip_prefix('-')?;
-            let used = std::fs::metadata(e.path().join("key.txt"))
-                .and_then(|m| m.modified())
-                .unwrap_or(UNIX_EPOCH);
-            Some((name, used))
-        })
-        .collect();
-    for name in to_trim(entries, keep) {
-        let _ = std::fs::remove_dir_all(root.join(name));
-    }
-}
-
-/// Reads a child's output on a thread of its own, so a full pipe never stops the child.
-fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut bytes);
-        }
-        bytes
-    })
-}
 
 /// One translate-native run: how long it took and what it listed.
 fn execute(inv: &Invocation) -> Result<(u64, Listing), Failure> {
@@ -634,6 +287,7 @@ impl Exes<'_> {
                         self.engines[i],
                         std::env::var("RUSTFLAGS").unwrap_or_default()
                     ),
+                    CACHE_KEEP,
                 )
             });
             match entry.as_ref().and_then(|e| e.file(exe_file)) {
@@ -696,7 +350,7 @@ pub fn run(o: &Options) -> Result<i32, Failure> {
         );
         return Ok(0);
     }
-    let work = work_dir(o.work.as_deref(), o.keep)
+    let work = work_dir("translate-ab", o.work.as_deref(), o.keep)
         .or_else(|e| fail(format!("work folder: {e}"), ERROR))?;
     eprintln!("translate-ab: working in {}", work.display());
     let mut cleanup = Cleanup {
@@ -713,7 +367,9 @@ pub fn run(o: &Options) -> Result<i32, Failure> {
     let cache_root = if o.no_cache {
         None
     } else {
-        o.cache.clone().or_else(default_cache_dir)
+        o.cache
+            .clone()
+            .or_else(|| default_cache_dir("translate-ab"))
     };
     let inputs = input_files(&paths).or_else(|e| fail(format!("shader files: {e}"), ERROR))?;
     // The translator that makes a pass is the revision's own tools/translate-ab, built from its
@@ -780,6 +436,7 @@ pub fn run(o: &Options) -> Result<i32, Failure> {
                             jobs: o.jobs,
                             engine: engines[i].clone(),
                         }),
+                        CACHE_KEEP,
                     )
                 });
             let kept = entry
@@ -967,57 +624,9 @@ mod tests {
         assert!(e.to_string().contains(&link.display().to_string()), "{e}");
     }
 
-    #[test]
-    fn the_cache_keeps_the_entries_used_last() {
-        let at = |s: u64| UNIX_EPOCH + Duration::from_secs(s);
-        let entries = vec![
-            ("pass-b".to_owned(), at(30)),
-            ("pass-a".to_owned(), at(10)),
-            ("pass-c".to_owned(), at(20)),
-        ];
-        assert_eq!(to_trim(entries.clone(), 2), ["pass-a"]);
-        assert_eq!(to_trim(entries.clone(), 3), Vec::<String>::new());
-        assert_eq!(to_trim(entries, 0).len(), 3);
-    }
-
-    #[test]
-    fn trimming_removes_old_entries_of_one_kind_only() {
-        let root = std::env::temp_dir().join(format!("translate-ab-trim-{}", std::process::id()));
-        let entries: Vec<Entry> = (0..3)
-            .map(|i| Entry::new(&root, "pass", format!("key {i}")))
-            .collect();
-        for (i, e) in entries.iter().enumerate() {
-            e.put("pass.txt", |tmp| std::fs::write(tmp, "x")).unwrap();
-            std::fs::File::options()
-                .write(true)
-                .open(e.dir.join("key.txt"))
-                .unwrap()
-                .set_modified(UNIX_EPOCH + Duration::from_secs(100 + i as u64))
-                .unwrap();
-        }
-        let exe = Entry::new(&root, "exe", "key exe".into());
-        exe.put("x", |tmp| std::fs::write(tmp, "x")).unwrap();
-        // Using the oldest pass makes it the newest.
-        assert!(entries[0].file("pass.txt").is_some());
-        trim(&root, "pass", 2);
-        let kept = [&entries[0], &entries[1], &entries[2], &exe].map(|e| e.dir.exists());
-        std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(kept, [true, false, true, true]);
-    }
-
     /// Held by tests that set the stop flag or run a child (which looks at it), so one test's stop
     /// is not another's.
     static STOP_FLAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    fn a_stop_is_noticed_between_steps() {
-        let _flag = STOP_FLAG.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(checkpoint().is_ok());
-        interrupt::set(true);
-        let stopped = checkpoint();
-        interrupt::set(false);
-        assert_eq!(stopped.err().map(|f| f.code), Some(INTERRUPTED));
-    }
 
     #[test]
     fn each_side_builds_into_a_target_folder_of_its_own() {
@@ -1058,40 +667,5 @@ mod tests {
         // Only the bytes differ (positive control: size and time are as they were).
         assert_eq!((meta.len(), meta.modified().unwrap()), (4, mtime));
         assert_ne!(before, after);
-    }
-
-    #[test]
-    fn cleanup_leaves_what_was_in_the_work_folder() {
-        let parent = std::env::temp_dir().join(format!("translate-ab-own-{}", std::process::id()));
-        std::fs::create_dir_all(&parent).unwrap();
-        std::fs::write(parent.join("base-user.txt"), "mine").unwrap();
-        let dir = work_dir(Some(&parent), false).unwrap();
-        std::fs::write(dir.join("base-translate-native"), "ours").unwrap();
-        std::fs::create_dir_all(target_dir(&dir, "base").join("release")).unwrap();
-        drop(Cleanup {
-            repo: dir.clone(),
-            work: dir.clone(),
-            worktrees: Vec::new(),
-            keep: false,
-        });
-        let user = parent.join("base-user.txt").exists();
-        let ours = dir.join("base-translate-native").exists() || target_dir(&dir, "base").exists();
-        let _ = std::fs::remove_dir_all(&parent);
-        // What this run made is gone (positive control: cleanup ran).
-        assert!(!ours);
-        assert!(user, "the user's base-user.txt was removed");
-    }
-
-    #[test]
-    fn each_session_has_a_folder_of_its_own_unless_kept() {
-        let parent = std::env::temp_dir().join(format!("translate-ab-dirs-{}", std::process::id()));
-        let a = work_dir(Some(&parent), false).unwrap();
-        let b = work_dir(Some(&parent), false).unwrap();
-        let kept = work_dir(Some(&parent), true).unwrap();
-        let parent = parent.canonicalize().unwrap();
-        std::fs::remove_dir_all(&parent).unwrap();
-        assert_ne!(a, b);
-        assert!(a.starts_with(&parent) && a != parent, "{}", a.display());
-        assert_eq!(kept, parent);
     }
 }
