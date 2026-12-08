@@ -1,0 +1,93 @@
+# Builds a play-* snapshot branch of this fork and publishes it as a release.
+#
+# The snapshot's last commit, "Release inputs for <branch>", holds
+# .github/fork-release/: release.env (names, base release, mode), facts.json
+# (the resolved change list), the publish script, the notes generator and
+# the install text. The publish script's --ci steps read only those files,
+# the checkout and this run's build. Mode, from release.env:
+#   release     build, package, upload the zip as an artifact, publish
+#   build-only  build, package, upload the zip as an artifact
+#   local       published from elsewhere: nothing to do
+name: Fork release
+
+on:
+  push:
+    branches: ['play-*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and release the snapshot
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out the snapshot and the commit under it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check the release inputs
+        id: check
+        run: .github/fork-release/publish-play.sh --ci --out "$RUNNER_TEMP/publish" check
+
+      - name: Free disk space
+        if: steps.check.outputs.mode != 'local'
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install Nix
+        if: steps.check.outputs.mode != 'local'
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      # Only the build tools of the flake's devShell, from its locked nixpkgs
+      # (the devShell also carries the runtime: umu-launcher, winetricks). The
+      # flake is read from a copy: the checkout is shallow.
+      - name: Build larp.exe
+        if: steps.check.outputs.mode != 'local'
+        run: |
+          start=$(date +%s)
+          flake="$RUNNER_TEMP/flake" && mkdir -p "$flake" && cp flake.nix flake.lock "$flake/"
+          nix shell --inputs-from "path:$flake" nixpkgs#cargo-xwin nixpkgs#llvmPackages_latest.clang-unwrapped \
+            nixpkgs#llvmPackages_latest.lld nixpkgs#llvmPackages_latest.llvm nixpkgs#directx-shader-compiler \
+            -c linux/build.sh --install-toolchain
+          echo "build seconds: $(( $(date +%s) - start ))"
+          sha256sum target/x86_64-pc-windows-msvc/release/larp.exe
+          df -h /
+          du -sh target ~/.cache/cargo-xwin ~/.rustup ~/.cargo/registry /nix/store 2> /dev/null || true
+
+      - name: Package the update zip
+        if: steps.check.outputs.mode != 'local'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_GH: gh
+        run: .github/fork-release/publish-play.sh --ci --out "$RUNNER_TEMP/publish" package
+
+      - name: Write the release notes
+        if: steps.check.outputs.mode != 'local'
+        run: .github/fork-release/publish-play.sh --ci --out "$RUNNER_TEMP/publish" notes
+
+      - name: Upload the zip and notes
+        if: steps.check.outputs.mode != 'local'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ github.ref_name }}
+          path: |
+            ${{ runner.temp }}/publish/*-UPDATE.zip
+            ${{ runner.temp }}/publish/notes.md
+          if-no-files-found: error
+
+      - name: Publish the release
+        if: steps.check.outputs.mode == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_GH: gh
+        run: .github/fork-release/publish-play.sh --ci --out "$RUNNER_TEMP/publish" --publish release
