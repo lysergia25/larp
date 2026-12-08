@@ -8740,6 +8740,8 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        #[cfg(test)]
+        copy_gate::hold(&self.copy_queue);
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
             let c = &copies[i];
@@ -20000,5 +20002,237 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+/// Tests hold the copy queue: the next [`Host::copy_send_refs`] first puts a
+/// wait on the copy queue for a fence the test signals from the CPU, so the
+/// copies sent run only when the test lets them.
+#[cfg(test)]
+mod copy_gate {
+    use std::sync::Mutex;
+    use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Fence};
+
+    static GATE: Mutex<Option<(ID3D12Fence, u64)>> = Mutex::new(None);
+
+    /// The next copy send waits on its queue for `fence` to reach `value`.
+    pub(super) fn set(fence: ID3D12Fence, value: u64) {
+        *GATE.lock().unwrap_or_else(|e| e.into_inner()) = Some((fence, value));
+    }
+
+    /// Clears a gate no copy send took.
+    pub(super) fn clear() {
+        GATE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    pub(super) fn hold(queue: &ID3D12CommandQueue) {
+        let gate = GATE.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((fence, value)) = gate {
+            // SAFETY: a queue and a fence of the same device; the test
+            // signals the fence (also on unwind) before it ends.
+            unsafe { queue.Wait(&fence, value) }.expect("a wait on the copy queue");
+        }
+    }
+}
+
+#[cfg(test)]
+mod copy_order_gpu_tests {
+    use super::*;
+
+    const LEN: u64 = 64 << 10;
+
+    fn buffer(
+        device: &ID3D12Device,
+        kind: D3D12_HEAP_TYPE,
+        state: D3D12_RESOURCE_STATES,
+    ) -> ID3D12Resource {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: kind,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: LEN,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a committed buffer (zeroed: no
+        // CREATE_NOT_ZEROED flag).
+        unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                state,
+                None,
+                &mut buffer,
+            )
+        }
+        .expect("a committed buffer");
+        buffer.expect("a committed buffer")
+    }
+
+    /// Runs `record` on a graphics list of its own, sent to the host's
+    /// graphics queue.
+    fn graphics(host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+        // SAFETY: plain D3D12 calls on objects made here; the allocator and
+        // list are kept by the caller's wait (`finish`) through the fence.
+        unsafe {
+            let allocator: ID3D12CommandAllocator = host
+                .device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("an allocator");
+            let list: ID3D12GraphicsCommandList = host
+                .device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                .expect("a list");
+            record(&list);
+            list.Close().expect("a closed list");
+            host.queues[crate::queues::GRAPHICS]
+                .ExecuteCommandLists(&[Some(list.cast().expect("a list"))]);
+            KEPT.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((allocator, list));
+        }
+    }
+
+    static KEPT: Mutex<Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>> =
+        Mutex::new(Vec::new());
+
+    /// Lets the copy queue go, also when the test fails before it does.
+    struct Release<'a>(&'a ID3D12Fence);
+
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            copy_gate::clear();
+            // SAFETY: a fence of ours, signalled from the CPU.
+            let _ = unsafe { self.0.Signal(1) };
+        }
+    }
+
+    fn wait(fence: &ID3D12Fence, value: u64, within: std::time::Duration) -> bool {
+        let until = std::time::Instant::now() + within;
+        // SAFETY: a plain query.
+        while unsafe { fence.GetCompletedValue() } < value {
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// One copy-queue upload, a graphics-queue send standing for the
+    /// texture uploads (after the copies' signal when `early`, before the
+    /// copies otherwise), then a graphics list behind the copies
+    /// ([`Host::behind_copies`]) that copies the upload's destination to a
+    /// read-back buffer. The copy queue is held until the list has had
+    /// 300 ms to run: a list that ran in that time did not wait for the
+    /// copies. Returns the bytes the list read.
+    fn upload_then_read(host: &Host, early: bool, byte: u8) -> Vec<u8> {
+        let device = &host.device;
+        let upload = buffer(
+            device,
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        let card = buffer(device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+        let back = buffer(
+            device,
+            D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        // SAFETY: plain D3D12 calls on objects made here; mapped ranges lie
+        // inside the buffers.
+        unsafe {
+            let mut data = std::ptr::null_mut();
+            upload
+                .Map(0, None, Some(&mut data))
+                .expect("a mapped upload buffer");
+            std::ptr::write_bytes(data.cast::<u8>(), byte, LEN as usize);
+            upload.Unmap(0, None);
+            let gate: ID3D12Fence = device
+                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                .expect("a gate fence");
+            let done: ID3D12Fence = device
+                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                .expect("a fence");
+            let release = Release(&gate);
+            // The submission lock, as every copy send has it.
+            let _submitting = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            copy_gate::set(gate.clone(), 1);
+            let copy = [CopyRef {
+                class: CopyClass::Object,
+                to: &card,
+                from: &upload,
+                offset: 0,
+                at: 0,
+                len: LEN,
+            }];
+            let texture_uploads = || graphics(host, |_| {});
+            if !early {
+                texture_uploads();
+            }
+            host.copy_send_refs(u64::MAX / 2, &copy);
+            host.signal_copies();
+            if early {
+                texture_uploads();
+            }
+            host.behind_copies(crate::queues::GRAPHICS);
+            graphics(host, |list| list.CopyBufferRegion(&back, 0, &card, 0, LEN));
+            host.queues[crate::queues::GRAPHICS]
+                .Signal(&done, 1)
+                .expect("a signal");
+            let early_read = wait(&done, 1, std::time::Duration::from_millis(300));
+            drop(release);
+            assert!(
+                wait(&done, 1, std::time::Duration::from_secs(10)),
+                "the reading list never finished"
+            );
+            let mut data = std::ptr::null_mut();
+            back.Map(
+                0,
+                Some(&D3D12_RANGE {
+                    Begin: 0,
+                    End: LEN as usize,
+                }),
+                Some(&mut data),
+            )
+            .expect("a mapped read-back");
+            let read = std::slice::from_raw_parts(data.cast::<u8>(), LEN as usize).to_vec();
+            back.Unmap(0, Some(&D3D12_RANGE::default()));
+            assert!(
+                !early_read,
+                "the reading list finished while the copy queue was held (read {:#04x})",
+                read[0]
+            );
+            read
+        }
+    }
+
+    /// A list sent behind the copies ([`Host::behind_copies`]) reads what
+    /// they wrote, though the copy queue runs them only after the list was
+    /// sent; with the copy queue's uploads and signal before the texture
+    /// uploads (`LARP_EARLY_UPLOADS`, on) and after them (off).
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn a_list_behind_the_copies_reads_their_bytes_while_the_copy_queue_is_held() {
+        let host = host().expect("a D3D12 host");
+        for (early, byte) in [(true, 0xa5), (false, 0x3c)] {
+            let read = upload_then_read(host, early, byte);
+            let wrong = read.iter().filter(|&&b| b != byte).count();
+            assert_eq!(
+                wrong, 0,
+                "early {early}: {wrong} of {LEN} bytes are not the upload's {byte:#04x}"
+            );
+        }
     }
 }
