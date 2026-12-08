@@ -74,9 +74,9 @@ fn build() -> &'static [u8; 32] {
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
-        // And whether point samples are read as texel loads (under Wine they
-        // are, `host.rs`): a translation cached with one must not be served
-        // to the other.
+        // And whether point samples are read as texel loads (under Wine on
+        // NVIDIA they are, `host.rs`): a translation cached with one must not
+        // be served to the other.
         hash.update(&[u8::from(larp_shader::emit::host_point_loads())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
