@@ -21488,6 +21488,87 @@ mod int_image_load_tests {
         assert!(!super::point_load_sampler(&POINT_CLAMP[..3]));
     }
 
+    /// A sampling instruction: MIMG opcode `op` of dimension `dim` (1: 2D, 5: 2D array),
+    /// `vdata`, coordinates (and level, after them) from `vaddr`, the image at s[16:23], the
+    /// sampler at s[24:27], the first channel.
+    const fn image_sample(op: u32, dim: u32, vdata: u8, vaddr: u8) -> [u32; 2] {
+        [
+            0x3C << 26 | op << 18 | 1 << 8 | dim << 3,
+            (24 >> 2) << 21 | (16 >> 2) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    }
+
+    /// The functions the sampling instruction `image` lowers to with a point, clamp immediate
+    /// sampler, after `prelude`, on a host that reads point samples as texel loads.
+    fn point_clamp_names(prelude: &[u32], image: [u32; 2]) -> Vec<String> {
+        super::with_host_point_loads(true, || {
+            let mut words = immediate_sampler(POINT_CLAMP);
+            words.extend_from_slice(prelude);
+            // v_mov_b32 v0, v5
+            dxil_names(&emit_image_cs_with(
+                &words,
+                image,
+                &[vop1(0x001, 0, 256 + 5)],
+            ))
+        })
+    }
+
+    fn is_sample(names: &[String]) -> bool {
+        names.iter().any(|n| n.starts_with("dx.op.sample"))
+            && !names.iter().any(|n| n == "dx.op.textureLoad.f32")
+    }
+
+    fn is_load(names: &[String]) -> bool {
+        names.iter().any(|n| n == "dx.op.textureLoad.f32")
+            && !names.iter().any(|n| n.starts_with("dx.op.sample"))
+    }
+
+    #[test]
+    fn point_sample_at_a_level_is_a_load_only_at_level_zero() {
+        const IMAGE_SAMPLE_L: u32 = 0x24;
+        // v_mov_b32 v3, 0: the level after the coordinates v[1:2].
+        let zero = point_clamp_names(
+            &[vop1(0x001, 3, 128)],
+            image_sample(IMAGE_SAMPLE_L, 1, 5, 1),
+        );
+        assert!(is_load(&zero), "{zero:?}");
+        // v3 a root constant: a level the program does not know.
+        let some = point_clamp_names(&[], image_sample(IMAGE_SAMPLE_L, 1, 5, 1));
+        assert!(is_sample(&some), "{some:?}");
+        // v_mov_b32 v3, 1.0
+        let one = point_clamp_names(
+            &[vop1(0x001, 3, 242)],
+            image_sample(IMAGE_SAMPLE_L, 1, 5, 1),
+        );
+        assert!(is_sample(&one), "{one:?}");
+    }
+
+    #[test]
+    fn point_samples_other_than_a_plain_2d_level_zero_stay_samples() {
+        const IMAGE_SAMPLE_LZ: u32 = 0x27;
+        const IMAGE_SAMPLE_C_LZ: u32 = 0x2F;
+        const IMAGE_SAMPLE_LZ_O: u32 = 0x37;
+        let plain = point_clamp_names(&[], image_sample(IMAGE_SAMPLE_LZ, 1, 5, 1));
+        assert!(is_load(&plain), "{plain:?}");
+        // A 2D array: x, y and the slice at v[1:3].
+        let array = point_clamp_names(&[], image_sample(IMAGE_SAMPLE_LZ, 5, 5, 1));
+        assert!(is_sample(&array), "{array:?}");
+        // A comparison: the reference at v1, then x, y.
+        let compare = point_clamp_names(&[], image_sample(IMAGE_SAMPLE_C_LZ, 1, 5, 1));
+        assert!(is_sample(&compare), "{compare:?}");
+        // Texel offsets at v1, then x, y.
+        let offset = point_clamp_names(&[], image_sample(IMAGE_SAMPLE_LZ_O, 1, 5, 1));
+        assert!(is_sample(&offset), "{offset:?}");
+    }
+
+    #[test]
+    fn point_load_sampler_needs_clamp_in_both_directions() {
+        // Wrap in v (console mode 0), clamp in u and w.
+        assert!(!super::point_load_sampler(&[2 | 2 << 6, 0, 0, 0]));
+        // Clamp in u and v, wrap in w: w is not read by a 2D sample.
+        assert!(super::point_load_sampler(&[2 | 2 << 3, 0, 0, 0]));
+    }
+
     #[test]
     fn mixed_shift_and_float_stays_texture_load_f32() {
         // v_lshrrev_b32 v6, 16, v5; v_add_f32 v0, v5, v6
