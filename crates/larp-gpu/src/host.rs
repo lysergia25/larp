@@ -3121,6 +3121,11 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        // Under Wine (vkd3d-proton) a 2D sample at level 0 through a point, clamp immediate
+        // sampler is read as the texel load it amounts to (`set_host_point_loads`).
+        let point_loads = on_wine();
+        larp_shader::emit::set_host_point_loads(point_loads);
+        tracing::info!(on = point_loads, "host device: point samples read as texel loads");
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
