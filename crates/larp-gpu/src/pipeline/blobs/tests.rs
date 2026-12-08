@@ -86,11 +86,15 @@ struct Driver(RefCell<Vec<Call<Vec<u8>>>>);
 
 impl Driver {
     fn request(&self, store: &Store, own: &[u8], warmup: bool) -> bool {
+        self.request_kind(store, "graphics", own, warmup)
+    }
+
+    fn request_kind(&self, store: &Store, kind: &str, own: &[u8], warmup: bool) -> bool {
         let (result, skipped) = unless_on_disk(warmup, || {
             pipeline_in(
                 Some(store),
                 PSO,
-                "graphics",
+                kind,
                 |cached| {
                     let mut calls = self.0.borrow_mut();
                     match cached {
@@ -180,6 +184,25 @@ fn resident_warmup_materializes_a_graphics_blob_that_default_warmup_skips() {
     assert!(!driver.request(&store, BLOB_A, resident.needs_blob_only(true)));
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert!(!resident.release_if_unasked(true));
+}
+
+#[test]
+fn a_deferred_compute_pipeline_with_its_blob_on_disk_is_not_created_while_warming() {
+    use super::super::make::Pending;
+
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let first_run = disk(&scratch.0, A);
+    assert!(!driver.request_kind(&first_run, "compute", BLOB_A, true));
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence(&first_run, BLOB_A);
+    drop(first_run);
+
+    // `LARP_DEFER_CACHED_COMPUTE=1`: a compute pipeline is not kept resident.
+    let store = disk(&scratch.0, A);
+    let deferred = Pending::new(Vec::new(), None);
+    assert!(driver.request_kind(&store, "compute", BLOB_A, deferred.needs_blob_only(false)));
+    driver.assert_calls(&[]);
 }
 
 fn a_b_a(identity_b: WindowsIdentity) {
