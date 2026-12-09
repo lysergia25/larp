@@ -39,12 +39,19 @@ pub(crate) fn opt_copy_batch() -> bool {
 /// fence before it records its texture uploads (`LARP_EARLY_UPLOADS`), so
 /// that a copy queue of its own can run beside that work. On when unset;
 /// otherwise read by the switch words (`larp_core::switch`), so `0` / `off`
-/// records the texture uploads first. Read once, with one log line.
+/// records the texture uploads first. Decided once per process, with one log
+/// line.
 pub(crate) fn early_uploads() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os(EARLY_UPLOADS).is_none() || larp_core::switch::on(EARLY_UPLOADS);
-        tracing::info!(on, "perf: copy-queue uploads before texture uploads ({EARLY_UPLOADS}; 0 records the texture uploads first)");
+        let on = match std::env::var_os(EARLY_UPLOADS) {
+            None => true,
+            Some(_) => larp_core::switch::on(EARLY_UPLOADS),
+        };
+        tracing::info!(
+            on,
+            "perf: copy uploads before texture uploads ({EARLY_UPLOADS}, 0: off)"
+        );
         on
     })
 }
@@ -96,8 +103,8 @@ mod tests {
         assert!(flag_on(Some(OsStr::new(""))));
     }
 
-    /// Set in the process [`early_child`] starts: `on`, `off`, or `unset`
-    /// (which also removes the variable).
+    /// Set in the process [`early_child`] starts, to what that process
+    /// expects the switch to read as: `on` or `off`.
     const EARLY_EXPECT: &str = "LARP_EARLY_UPLOADS_TEST_EXPECT";
 
     /// Starts this test binary again for this test with `LARP_EARLY_UPLOADS`

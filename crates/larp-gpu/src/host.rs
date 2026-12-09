@@ -8628,8 +8628,8 @@ impl Host {
             }
             held.push(send.copy);
         }
-        // Until this submission has finished (it is counted started); an
-        // arena's piece is kept by its arena until then.
+        // Uploads of their own are kept until this submission has finished
+        // (it is counted started); an arena's piece stays with its arena.
         if !retired_up.is_empty() {
             retire_release(retired_bytes, retired_up);
         }
@@ -11623,6 +11623,11 @@ impl Host {
         // ([`Host::behind_copies`]). Readback objects' bytes go to the
         // graphics queue after the texture uploads either way.
         let early = crate::perf_flags::early_uploads();
+        // Without copy batching the pieces' own uploads go first in either
+        // order: they use the pieces' table and tile mappings, the open
+        // objects the copies' table and their upload memory, so the two
+        // share nothing on the CPU, and the copy queue gets the pieces'
+        // copies first either way.
         if !crate::perf_flags::opt_copy_batch() {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(&mut uploads);
@@ -20053,8 +20058,8 @@ mod copy_order_gpu_tests {
         std::mem::forget(object.clone());
     }
 
-    /// A committed buffer of `len` bytes; a default-heap one
-    /// is zeroed (no CREATE_NOT_ZEROED flag). Kept ([`keep`]).
+    /// A committed buffer of `len` bytes on a heap of type `kind`, kept
+    /// ([`keep`]). Its bytes start zeroed: no `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`.
     fn buffer(
         device: &ID3D12Device,
         kind: D3D12_HEAP_TYPE,
@@ -20134,24 +20139,25 @@ mod copy_order_gpu_tests {
         }
     }
 
-    /// Holds the copy queue: a wait on it for a fence of its own, which
-    /// dropping the gate, or a watchdog after `timeout`, signals from the CPU.
+    /// Holds the copy queue behind a fence of its own; dropping the gate,
+    /// or a watchdog after `timeout`, signals that fence from the CPU.
     struct CopyGate(ID3D12Fence, std::sync::mpsc::Sender<()>);
 
     impl CopyGate {
         fn new(host: &Host, timeout: std::time::Duration) -> Self {
             let gate = fence(&host.device);
-            // SAFETY: the host's copy queue and a fence of the same device;
-            // the fence is signalled when the gate drops or by the watchdog.
-            unsafe { host.copy_queue.Wait(&gate, 1) }.expect("a wait on the copy queue");
             let (cancel, stopped) = std::sync::mpsc::channel();
             let watchdog = gate.clone();
+            // The watchdog first, so the wait below is never left without one.
             std::thread::spawn(move || {
                 if stopped.recv_timeout(timeout).is_err() {
                     // SAFETY: a fence of ours, signalled from the CPU.
                     let _ = unsafe { watchdog.Signal(1) };
                 }
             });
+            // SAFETY: the host's copy queue and a fence of the same device;
+            // the fence is signalled when the gate drops or by the watchdog.
+            unsafe { host.copy_queue.Wait(&gate, 1) }.expect("a wait on the copy queue");
             Self(gate, cancel)
         }
     }
@@ -20253,13 +20259,13 @@ mod copy_order_gpu_tests {
 
     /// A list sent behind the copies ([`Host::behind_copies`]) waits for
     /// them while the copy queue is held, and then reads what they wrote:
-    /// the order every reader of the copy queue's writes relies on, wherever
-    /// the copies and their signal sit among a submission's other sends. A
-    /// control first sends the same reading list without
+    /// the order every reader of the copy queue's writes relies on. Where
+    /// `Host::submit` puts the copies and their signal is not tested here.
+    /// A control first sends the same reading list without
     /// `behind_copies`: it must finish while the copy queue is held and read
     /// zeros, which shows the setup sees a reader that does not wait, and
     /// times how long the held reader is given (20 times the control's
-    /// time, at least 300 ms).
+    /// time, from 300 ms to 10 s).
     #[test]
     #[ignore = "requires a D3D12 device"]
     fn a_list_behind_the_copies_waits_for_a_held_copy_queue() {
@@ -20297,7 +20303,11 @@ mod copy_order_gpu_tests {
             "control: a reader not behind the copies read the copies' bytes"
         );
 
-        let gate = CopyGate::new(host, std::time::Duration::from_secs(20));
+        let window = (took * 20).clamp(
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_secs(10),
+        );
+        let gate = CopyGate::new(host, window + std::time::Duration::from_secs(10));
         let (card, signalled) = held_upload(host);
         let (back, done) = (
             buffer(
@@ -20310,7 +20320,6 @@ mod copy_order_gpu_tests {
         );
         let _behind = host.behind_copies(&signalled, crate::queues::GRAPHICS);
         read_on_graphics(host, &card, &back, &done);
-        let window = (took * 20).max(std::time::Duration::from_millis(300));
         let early = reached(&done, 1, window);
         drop(gate);
         assert!(
