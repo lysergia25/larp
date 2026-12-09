@@ -3256,6 +3256,8 @@ fn create() -> windows::core::Result<Host> {
                 "LARP_NO_LIVE_QUADS: entries that are no 16-digit shader hash (nor all); the value is read as unset unless all is in it"
             );
         }
+        // NVIDIA's graphics stages read user data at rows the driver cannot know
+        // (`larp_shader::emit::USER_ZERO`); the NVIDIA float forms need it too.
         let nvidia = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
