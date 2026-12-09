@@ -34,7 +34,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::Shader;
@@ -316,6 +316,14 @@ impl Pending {
 
     pub(super) fn needs_blob_only(&self, keep_resident: bool) -> bool {
         !keep_resident && self.asked.load(Ordering::Relaxed) == u64::MAX
+    }
+
+    /// Whether it is being made: taken ([`Queue::pop`], [`claim`]) and not
+    /// made, released ([`Pending::release_if_unasked`]) or given up
+    /// ([`give_up_job`]) since. One released and taken again is being made
+    /// again, its shaders with it.
+    fn in_making(&self) -> bool {
+        self.queue_state.load(Ordering::Relaxed) == MAKING && self.made.get().is_none()
     }
 
     /// Whether it is a compute pipeline.
@@ -1874,11 +1882,15 @@ struct Queue {
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
-    /// first pipeline with one has the driver compile it.
+    /// first pipeline with one has the driver compile it. One whose first
+    /// pipeline ended not made leaves it again ([`Queue::lapse`]).
     started: BTreeSet<usize>,
-    /// Of those, the ones the first pipeline is still being made with, and
-    /// by which worker: until that worker pops again ([`Queue::done`]).
-    compiling: Vec<(usize, usize)>,
+    /// Of those, the ones the first pipeline is still being made with, each
+    /// with that pipeline: until it is made, released or given up
+    /// ([`Pending::in_making`]), whoever ends it (its worker, or [`lost`] for
+    /// one the compiler crashed under). Pruned at each pop ([`Queue::lapse`]).
+    /// Weak: a mark keeps no pipeline, or its host object, alive.
+    compiling: Vec<(Weak<Pending>, usize)>,
 }
 
 impl Queue {
@@ -1892,9 +1904,24 @@ impl Queue {
         }
     }
 
-    /// Worker `worker` made what it popped last (or leaves).
-    fn done(&mut self, worker: usize) {
-        self.compiling.retain(|&(w, _)| w != worker);
+    /// Drops the marks of pipelines no longer being made. A shader whose
+    /// pipeline ended not made (given up for a crashed worker, refused or
+    /// failed by the driver, left out) may never have been compiled: the next
+    /// pipeline with it is the first again, and holds it in turn. One made, or
+    /// made for its blob and released, stays started. A pipeline dropped
+    /// since (the title keeps those it created) only loses its marks.
+    fn lapse(&mut self) {
+        let started = &mut self.started;
+        self.compiling.retain(|(p, key)| {
+            let Some(p) = p.upgrade() else { return false };
+            if p.in_making() {
+                return true;
+            }
+            if matches!(p.made.get(), Some(None)) {
+                started.remove(key);
+            }
+            false
+        });
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -1918,7 +1945,7 @@ impl Queue {
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
-        self.done(worker);
+        self.lapse();
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
@@ -1931,7 +1958,7 @@ impl Queue {
             .or_else(|| self.pop_graphics())?;
         for key in p.stage_keys() {
             if self.started.insert(key) {
-                self.compiling.push((worker, key));
+                self.compiling.push((Arc::downgrade(&p), key));
             }
         }
         p.queue_state.store(MAKING, Ordering::Relaxed);
@@ -2433,7 +2460,6 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             if let Some((i, steady)) = hold_role
                 && leaves(i, steady, holding_input())
             {
-                QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
                 WORKERS.fetch_sub(1, Ordering::Relaxed);
                 return;
             }
@@ -2998,11 +3024,7 @@ fn watch() {
 
 /// The worker at `slot` is gone with the pipeline it was making.
 fn lost(slot: usize) {
-    let job = {
-        let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-        jobs.get_mut(slot).and_then(Option::take)
-    };
-    let Some(p) = job else {
+    let Some(p) = give_up_job(slot) else {
         return;
     };
     GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed);
@@ -3036,13 +3058,6 @@ fn lost(slot: usize) {
             let _ = writeln!(f, "{line}");
         }
     }
-    let _ = p.made.set(None);
-    std::sync::atomic::fence(Ordering::SeqCst);
-    {
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
-    }
     // The crashed worker never comes back from its compile: drop its busy
     // and worker counts before replacing it, and count its queue slot done.
     BUSY.fetch_sub(1, Ordering::Relaxed);
@@ -3061,6 +3076,25 @@ fn lost(slot: usize) {
     } else if !spawn_worker() {
         tracing::warn!("no worker to take the place of the one the compiler crashed under");
     }
+}
+
+/// Takes the pipeline the worker at `slot` was making ([`ACTIVE_JOBS`]) and
+/// ends it as not made, for a worker that never finishes it ([`lost`]): the
+/// threads waiting for it wake, and the queue holds its shaders no more
+/// ([`Pending::in_making`]). The pipeline, if the slot had one.
+fn give_up_job(slot: usize) -> Option<Arc<Pending>> {
+    let p = {
+        let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.get_mut(slot).and_then(Option::take)
+    }?;
+    let _ = p.made.set(None);
+    std::sync::atomic::fence(Ordering::SeqCst);
+    let (lock, done) = &DONE;
+    {
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+    Some(p)
 }
 
 /// Workers [`lost`] replaces in one run before the run is ended.
@@ -3309,7 +3343,9 @@ mod tests {
         let asked = of(&m1, &pe);
         queue.push(&asked, REQUESTED);
         assert_eq!(took(&mut queue, 2), "m1+pe");
-        // Worker 0 made a1: m1 is compiled, a2 is next again, in order.
+        // Worker 0 made a1 (for its blob, and released it): m1 is compiled, a2
+        // is next again, in order.
+        assert!(a1.release_if_unasked(false));
         assert_eq!(took(&mut queue, 0), "m1+pb");
         assert_eq!(took(&mut queue, 1), "m3+pd");
         // With none to pass to, the front one is made anyway.
@@ -3324,6 +3360,60 @@ mod tests {
         let [base, variant] = [a1.stage_keys().collect::<Vec<_>>(), quad.stage_keys().collect::<Vec<_>>()];
         assert_eq!(base[0], variant[0]);
         assert_ne!(base[1], variant[1]);
+    }
+
+    /// A worker the driver's compiler crashed under never pops again: the
+    /// pipeline it was making, taken from its slot and given up as [`lost`]
+    /// does, no longer holds its new shaders against the queued ones; the next
+    /// pipeline with one compiles it first, and holds it. One still being made
+    /// holds its shaders until it is released.
+    #[test]
+    fn a_pipeline_given_up_for_a_lost_worker_holds_its_shaders_no_more() {
+        let [m1, m2, m3, m4] = ["m1", "m2", "m3", "m4"].map(|n| shader("mesh", n));
+        let [pa, pb, pc, pd, pe, pf, pg] =
+            ["pa", "pb", "pc", "pd", "pe", "pf", "pg"].map(|n| shader("pixel", n));
+        let of = |m: &Arc<Shader>, p: &Arc<Shader>| {
+            Arc::new(Pending::new(vec![m.clone(), p.clone()], None))
+        };
+        let mut queue = Queue::new();
+        let [a1, a2, a3, b1, b2, c1, d1] = [
+            of(&m1, &pa),
+            of(&m1, &pb),
+            of(&m1, &pg),
+            of(&m2, &pc),
+            of(&m2, &pd),
+            of(&m3, &pe),
+            of(&m4, &pf),
+        ];
+        for p in [&a1, &a2, &a3, &b1, &b2, &c1, &d1] {
+            queue.push(p, QUEUED);
+        }
+        assert_eq!(took(&mut queue, 0), "m1+pa");
+        assert_eq!(took(&mut queue, 1), "m2+pc");
+        // Worker 0 crashes making a1 (in the last slot, which no other test
+        // uses) and is replaced by worker 2.
+        let slot = MAX_SLOTS - 1;
+        {
+            let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            jobs.resize(MAX_SLOTS, None);
+            jobs[slot] = Some(a1.clone());
+        }
+        let given_up = give_up_job(slot).expect("the slot's pipeline");
+        assert!(Arc::ptr_eq(&given_up, &a1));
+        assert!(give_up_job(slot).is_none(), "taken once");
+        let key = |p: &Pending, stage: usize| p.stage_keys().nth(stage).unwrap();
+        assert_eq!(took(&mut queue, 2), "m1+pb");
+        // Never compiled: pa is not started any more, m1 is again, by a2.
+        assert!(!queue.started.contains(&key(&a1, 1)));
+        // Worker 2 compiles m1 now, and worker 1 still makes b1: a3 and b2
+        // wait.
+        assert_eq!(took(&mut queue, 3), "m3+pe");
+        // b1 made for its blob and released, and queued again: m2 is free.
+        assert!(b1.release_if_unasked(false));
+        queue.push(&b1, QUEUED);
+        assert_eq!(took(&mut queue, 4), "m2+pd");
+        // Compiled: pc stays started.
+        assert!(queue.started.contains(&key(&b1, 1)));
     }
 
     #[test]
