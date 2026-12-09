@@ -2408,6 +2408,11 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The switch that says whether point samples are read as texel loads whatever the host
+/// (`0` or `1`; see [`set_host_point_loads`]), read where the host is made and by `larp
+/// translate`.
+pub const POINT_LOADS_SWITCH: &str = "LARP_SHADER_POINT_LOADS";
+
 /// Whether level-0 samples through a point, clamp immediate sampler are read as texel loads
 /// (see [`set_host_point_loads`]).
 static HOST_POINT_LOADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2427,6 +2432,12 @@ thread_local! {
 /// sample in that shader's SPIR-V). Whether vkd3d-proton or the driver is at fault is not
 /// known; this is a workaround, to be removed once that sample reads right with it off on the
 /// heap path. Known once the host is made.
+///
+/// Not read as loads: samples in texel coordinates (`unrm`), whose divide and multiply by the
+/// size could land a whole-number coordinate a texel short. Not the same read as the sample:
+/// a view's lower level clamp (`ResourceMinLODClamp`), which the sample obeys and the load
+/// may not, and a coordinate within rounding of a texel's edge. [`POINT_LOADS_SWITCH`]
+/// `=0` turns the loads off.
 pub fn set_host_point_loads(on: bool) {
     HOST_POINT_LOADS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -13767,6 +13778,7 @@ impl<'a> Lower<'a> {
             let point_load = op == 62
                 && host_point_loads()
                 && kind == 2
+                && !*unorm
                 && !offset_word
                 && shs.len() == 1
                 && matches!(ss, Source::Constant(words) if point_load_sampler(words))
@@ -16790,6 +16802,11 @@ mod int_image_load_tests {
         // A comparison: the reference at v1, then x, y.
         let compare = point_clamp_names(&[], image_sample(IMAGE_SAMPLE_C_LZ, 1, 5, 1));
         assert!(is_sample(&compare), "{compare:?}");
+        // Texel coordinates (`unrm`, word 0 bit 12).
+        let mut texels = image_sample(IMAGE_SAMPLE_LZ, 1, 5, 1);
+        texels[0] |= 1 << 12;
+        let texels = point_clamp_names(&[], texels);
+        assert!(is_sample(&texels), "{texels:?}");
         // Texel offsets at v1, then x, y.
         let offset = point_clamp_names(&[], image_sample(IMAGE_SAMPLE_LZ_O, 1, 5, 1));
         assert!(is_sample(&offset), "{offset:?}");

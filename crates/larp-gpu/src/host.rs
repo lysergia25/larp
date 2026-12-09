@@ -3091,11 +3091,8 @@ fn headless_adapters_are_named_by_their_description() {
     assert_ne!(identity.adapter, other_identity.adapter);
 }
 
-/// The switch that says whether point samples are read as texel loads, whatever the host.
-const POINT_LOADS: &str = "LARP_SHADER_POINT_LOADS";
-
 /// Whether point samples are read as texel loads (`larp_shader::emit::set_host_point_loads`):
-/// what [`POINT_LOADS`] says (`1` or `0`), else under Wine on NVIDIA (`VendorId == 0x10de`)
+/// what `larp_shader::emit::POINT_LOADS_SWITCH` says (`1` or `0`), else under Wine on NVIDIA (`VendorId == 0x10de`)
 /// only, the one place the broken read was seen. AMD/RADV and Intel under Proton keep the
 /// sample until a run there shows the same.
 fn point_loads_wanted(wine: bool, vendor: u32, said: Option<&str>) -> bool {
@@ -3355,15 +3352,14 @@ fn create() -> windows::core::Result<Host> {
         // Under Wine (vkd3d-proton) on NVIDIA a 2D sample at level 0 through a point, clamp
         // immediate sampler is read as the texel load it amounts to (`set_host_point_loads`).
         let vendor = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map_or(0, |d| d.VendorId);
-        let said = larp_core::switch::word(POINT_LOADS, &["0", "1"]);
+        let switch = larp_shader::emit::POINT_LOADS_SWITCH;
+        let said = larp_core::switch::word(switch, &["0", "1"]);
         let point_loads = point_loads_wanted(!native, vendor, said);
         larp_shader::emit::set_host_point_loads(point_loads);
-        if !native || said.is_some() {
-            tracing::info!(
-                on = point_loads,
-                "host device: point samples read as texel loads ({POINT_LOADS}=0 or 1 overrides)"
-            );
-        }
+        tracing::info!(
+            on = point_loads,
+            "host device: point samples read as texel loads (set {switch}=0 or 1 to choose)"
+        );
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
