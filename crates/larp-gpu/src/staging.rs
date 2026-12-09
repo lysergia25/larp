@@ -267,8 +267,9 @@ impl Made {
     ///
     /// # Safety
     ///
-    /// `memory` outlives the [`Staging`] the arena is added to: its pieces
-    /// are written through a pointer into it.
+    /// `memory` outlives the [`Staging`] the arena is added to, and is not
+    /// otherwise read or written while pieces may still be cut from it: its
+    /// pieces are written through a pointer into it.
     pub(crate) unsafe fn over(buffer: ID3D12Resource, memory: &mut [u8]) -> Made {
         assert!(memory.len() as u64 >= ARENA, "an arena's bytes");
         Made {

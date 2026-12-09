@@ -645,8 +645,8 @@ impl Feed {
     }
 
     /// `[at, reach)`: heap offsets of the copy about to be queued, its pad
-    /// included. Where it begins inside the copy queued last and reaches its
-    /// end, that copy's pad is cut back to end where the next begins (or
+    /// included. Where it begins before the end of the copy queued last
+    /// (inside it, or before it) and reaches that end, that copy's pad is cut back to end where the next begins (or
     /// where its announced bytes end). Else both would write the pad's
     /// bytes, and the copy queue runs copies that write one byte in runs of
     /// their own, a barrier between each (`crate::host`'s `copy_runs`). A
@@ -1065,7 +1065,7 @@ static OWN_TOLD: AtomicBool = AtomicBool::new(false);
 /// pad, a gap between two copies) from title memory, over what the card
 /// wrote there: sound only where the card writes nothing, outside its own
 /// ranges ([`cards_own`]). Says once per caller (`#[track_caller]` through
-/// `gpu_writes`; the first 16 callers) where such a declared write lies
+/// `gpu_writes`; at most 16 callers) where such a declared write lies
 /// outside them, once the hooks have told them, against the ranges as they
 /// are at the declaration; checked
 /// while the feed's lock is free (it never waits for it). A root view's
@@ -2845,7 +2845,12 @@ mod tests {
     /// A feed of the heap `[start, start + heap)` of title memory, with an
     /// upload arena over `upload` and `buffer` as its upload buffer, and 20
     /// bytes at 0x20 queued: its cut holds 32, the 12 past it its pad.
-    fn feed_with_a_pad(
+    ///
+    /// # Safety
+    ///
+    /// `upload` outlives the feed: its pieces are written through a pointer
+    /// into it.
+    unsafe fn feed_with_a_pad(
         start: usize,
         heap: usize,
         buffer: &ID3D12Resource,
@@ -2864,7 +2869,7 @@ mod tests {
             follow: Follow::new(),
         };
         assert_eq!(Staging::piece(0x14), 0x20, "pieces on 16 bytes");
-        // SAFETY: the callers keep `upload` past the feed.
+        // SAFETY: `upload` outlives the feed (this function's contract).
         let made = unsafe { crate::staging::Made::over(buffer.clone(), upload) };
         feed.queue(
             start,
@@ -2878,7 +2883,8 @@ mod tests {
         feed
     }
 
-    /// The queued copies: (heap offsets, upload offset).
+    /// The queued copies: (heap offset where each begins, where it ends,
+    /// upload offset).
     fn spans(feed: &Feed) -> Vec<(u64, u64, u64)> {
         feed.queued
             .iter()
@@ -2903,8 +2909,9 @@ mod tests {
         crate::host::copy_queue_runs(&copies)
     }
 
-    /// The pad tests set `QUEUED` (`push_queued`), which no test reads:
-    /// cleared again however a test ends.
+    /// The pad tests set `QUEUED` (`push_queued`), which the host's
+    /// submissions read (`queued`) and no test does: cleared again however a
+    /// test ends.
     struct ClearQueued;
 
     impl Drop for ClearQueued {
@@ -2925,7 +2932,8 @@ mod tests {
         let title = vec![0u8; heap];
         let start = title.as_ptr() as usize;
         let (mut upload, buffer, card) = (vec![0u8; 16 << 20], inert_buffer(), inert_buffer());
-        let mut feed = feed_with_a_pad(start, heap, &buffer, &mut upload);
+        // SAFETY: `upload` is declared before `feed`, so it outlives it.
+        let mut feed = unsafe { feed_with_a_pad(start, heap, &buffer, &mut upload) };
         for &(from, to) in ranges {
             feed.queue(start, start + heap, start + from, start + to, &mut None)
                 .ok()
@@ -2955,7 +2963,7 @@ mod tests {
             (vec![(0x20, 0x34, 0), (0x10, 0x60, 0x20)], 1)
         );
         // Over the first's announced bytes, or ending where its pad begins
-        // (its own pad then over the first's): the first's pad goes, its
+        // (its own pad, where it has one, then over the first's): the first's pad goes, its
         // bytes stay. The title announced them twice: two copies, as without
         // pads.
         assert_eq!(
@@ -2965,6 +2973,12 @@ mod tests {
         assert_eq!(
             after_a_pad(0x30, 0x34, 0x100),
             (vec![(0x20, 0x34, 0), (0x30, 0x40, 0x20)], 2)
+        );
+        // A copy that coalesced carries the pad of its last piece: that pad
+        // is the one cut.
+        assert_eq!(
+            after_a_pad_then(&[(0x40, 0x44), (0x44, 0x50)], 0x100).0,
+            vec![(0x20, 0x44, 0), (0x44, 0x54, 0x30)]
         );
         // Only the copy queued last is cut: one behind it keeps its pad.
         assert_eq!(
@@ -2981,7 +2995,8 @@ mod tests {
         let title: Vec<u8> = (0..0x100u32).map(|i| i as u8).collect();
         let start = title.as_ptr() as usize;
         let (mut upload, buffer, card) = (vec![0u8; 16 << 20], inert_buffer(), inert_buffer());
-        let mut joined = feed_with_a_pad(start, title.len(), &buffer, &mut upload);
+        // SAFETY: `upload` is declared before `joined`, so it outlives it.
+        let mut joined = unsafe { feed_with_a_pad(start, title.len(), &buffer, &mut upload) };
         let heap_end = start + title.len();
         joined
             .queue(start, heap_end, start + 0x40, start + 0x50, &mut None)
@@ -3010,30 +3025,6 @@ mod tests {
             after_a_pad(0x00, 0x10, 0x100),
             (vec![(0x20, 0x40, 0), (0x00, 0x10, 0x20)], 1)
         );
-        // Over the first's bytes, its own pad (dropped: over them too) short
-        // of the first's end: the first stays whole.
-        assert_eq!(
-            after_a_pad(0x30, 0x33, 0x100),
-            (vec![(0x20, 0x40, 0), (0x30, 0x33, 0x20)], 2)
-        );
-        // A pad is dropped only over the copy queued last: over one behind
-        // it, it is kept (two copies of those bytes, as the pad's own doc
-        // says of copies behind the last).
-        assert_eq!(
-            after_a_pad_then(&[(0x48, 0x50), (0x14, 0x20)], 0x100).0,
-            vec![(0x20, 0x40, 0), (0x48, 0x58, 0x20), (0x14, 0x24, 0x30)]
-        );
-        // Before the first, its own pad short of it: kept.
-        assert_eq!(
-            after_a_pad(0x00, 0x0c, 0x100),
-            (vec![(0x20, 0x40, 0), (0x00, 0x10, 0x20)], 1)
-        );
-        // Before the first, its own pad over the first's announced bytes: it
-        // gets no pad.
-        assert_eq!(
-            after_a_pad(0x14, 0x20, 0x100),
-            (vec![(0x20, 0x40, 0), (0x14, 0x20, 0x20)], 1)
-        );
         // Inside the pad and ending short of the first's end, with no pad of
         // its own (the heap ends at 0x40): the first stays whole, since the
         // bytes past the next would go up in neither.
@@ -3044,13 +3035,48 @@ mod tests {
     }
 
     #[test]
+    fn a_new_copy_gets_no_pad_over_the_announced_bytes_of_the_last() {
+        let _clear = ClearQueued;
+        // Before the first, its own pad short of it, or ending where the
+        // first begins (touching, not over it): kept.
+        assert_eq!(
+            after_a_pad(0x00, 0x0c, 0x100),
+            (vec![(0x20, 0x40, 0), (0x00, 0x10, 0x20)], 1)
+        );
+        assert_eq!(
+            after_a_pad(0x10, 0x1c, 0x100).0,
+            vec![(0x20, 0x40, 0), (0x10, 0x20, 0x20)]
+        );
+        // Before the first, its own pad over the first's announced bytes: it
+        // gets no pad.
+        assert_eq!(
+            after_a_pad(0x14, 0x20, 0x100),
+            (vec![(0x20, 0x40, 0), (0x14, 0x20, 0x20)], 1)
+        );
+        // Over the first's bytes, its own pad (dropped: over them too) short
+        // of the first's end: the first stays whole.
+        assert_eq!(
+            after_a_pad(0x30, 0x33, 0x100),
+            (vec![(0x20, 0x40, 0), (0x30, 0x33, 0x20)], 2)
+        );
+        // Dropped only over the copy queued last: over one behind it, it is
+        // kept (two copies of those bytes, as the pad's own doc says of
+        // copies behind the last).
+        assert_eq!(
+            after_a_pad_then(&[(0x48, 0x50), (0x14, 0x20)], 0x100).0,
+            vec![(0x20, 0x40, 0), (0x48, 0x58, 0x20), (0x14, 0x24, 0x30)]
+        );
+    }
+
+    #[test]
     fn an_announcement_that_wants_upload_memory_cuts_no_pad_until_it_is_queued() {
         let _clear = ClearQueued;
         let title = vec![0u8; 0x100];
         let start = title.as_ptr() as usize;
         let (mut upload, mut more) = (vec![0u8; 16 << 20], vec![0u8; 16 << 20]);
         let buffer = inert_buffer();
-        let mut feed = feed_with_a_pad(start, title.len(), &buffer, &mut upload);
+        // SAFETY: `upload` is declared before `feed`, so it outlives it.
+        let mut feed = unsafe { feed_with_a_pad(start, title.len(), &buffer, &mut upload) };
         let heap_end = start + title.len();
         // A buffer of its own is wanted (more than an arena piece): nothing
         // is read from title memory, and nothing queued changes.
@@ -3076,7 +3102,7 @@ mod tests {
 
     #[cfg(feature = "diagnostics")]
     #[test]
-    fn a_card_write_is_said_only_where_it_lies_in_the_heap_outside_the_card_own() {
+    fn outside_own_is_the_first_part_of_a_write_in_the_heap_outside_the_card_own() {
         let (start, end) = (0x1000, 0x2000);
         let own = [(0x1100, 0x1200), (0x1400, 0x1500)];
         // Inside the card's own ranges, or wholly outside the heap: nothing.
