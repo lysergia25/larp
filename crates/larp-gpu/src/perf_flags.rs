@@ -36,18 +36,20 @@ pub(crate) fn opt_copy_batch() -> bool {
 }
 
 /// Whether a submission sends its copy-queue uploads and signals the copy
-/// fence before its texture uploads (`LARP_EARLY_UPLOADS`), so the copy
-/// queue runs while the texture uploads are recorded. `0` / `off` sends the
-/// texture uploads first, as before.
-#[inline]
+/// fence before it records its texture uploads (`LARP_EARLY_UPLOADS`), so
+/// that a copy queue of its own can run beside that work. On when unset;
+/// otherwise read by the switch words (`larp_core::switch`), so `0` / `off`
+/// records the texture uploads first. Read once, with one log line.
 pub(crate) fn early_uploads() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
-        &ON,
-        "LARP_EARLY_UPLOADS",
-        "copy-queue uploads before texture uploads",
-    )
+    *ON.get_or_init(|| {
+        let on = std::env::var_os(EARLY_UPLOADS).is_none() || larp_core::switch::on(EARLY_UPLOADS);
+        tracing::info!(on, "perf: copy-queue uploads before texture uploads ({EARLY_UPLOADS}; 0 records the texture uploads first)");
+        on
+    })
 }
+
+const EARLY_UPLOADS: &str = "LARP_EARLY_UPLOADS";
 
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
@@ -92,6 +94,65 @@ mod tests {
         assert!(flag_on(Some(OsStr::new("1"))));
         assert!(flag_on(Some(OsStr::new("on"))));
         assert!(flag_on(Some(OsStr::new(""))));
+    }
+
+    /// Set in the process [`early_child`] starts: `on`, `off`, or `unset`
+    /// (which also removes the variable).
+    const EARLY_EXPECT: &str = "LARP_EARLY_UPLOADS_TEST_EXPECT";
+
+    /// Starts this test binary again for this test with `LARP_EARLY_UPLOADS`
+    /// set to `value` (`None`: unset); `Err` with what it printed unless its
+    /// one test passed.
+    fn early_child(value: Option<&str>, expect: &str) -> Result<(), String> {
+        let mut command =
+            std::process::Command::new(std::env::current_exe().expect("this test binary"));
+        command
+            .args([
+                "--exact",
+                "perf_flags::tests::early_uploads_is_on_unless_switched_off",
+                "--test-threads=1",
+            ])
+            .env(EARLY_EXPECT, expect);
+        match value {
+            Some(v) => command.env(super::EARLY_UPLOADS, v),
+            None => command.env_remove(super::EARLY_UPLOADS),
+        };
+        let out = command.output().expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // One test run: a name that matches none passes with 0.
+        if out.status.success() && said.contains("1 passed;") {
+            Ok(())
+        } else {
+            Err(said)
+        }
+    }
+
+    /// Unset, `1` and `on` keep the early order; `0`, `off`, `false`, `no`
+    /// and an empty value record the texture uploads first. Each value in a
+    /// process of its own: the switch is read once.
+    #[test]
+    fn early_uploads_is_on_unless_switched_off() {
+        match std::env::var(EARLY_EXPECT).as_deref() {
+            Ok("on") => assert!(super::early_uploads()),
+            Ok("off") => assert!(!super::early_uploads()),
+            Ok(other) => panic!("{EARLY_EXPECT} is {other:?}"),
+            Err(_) => {
+                early_child(None, "on")
+                    .unwrap_or_else(|said| panic!("unset did not read as on:\n{said}"));
+                for v in ["1", "on"] {
+                    early_child(Some(v), "on")
+                        .unwrap_or_else(|said| panic!("{v:?} did not read as on:\n{said}"));
+                }
+                for v in ["0", "off", "false", "no", ""] {
+                    early_child(Some(v), "off")
+                        .unwrap_or_else(|said| panic!("{v:?} did not read as off:\n{said}"));
+                }
+            }
+        }
     }
 
     #[test]
