@@ -2252,6 +2252,8 @@ impl Shadow {
         // nothing comes back (the title's CPU reads none of it). The list
         // holds it, as any copy it uses.
         if self.fed {
+            #[cfg(feature = "diagnostics")]
+            crate::heapfeed::card_writes(address as usize, len as usize);
             list.hold_copy(self);
             return;
         }

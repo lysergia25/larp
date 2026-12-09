@@ -1021,6 +1021,57 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
     feed().cards_own = joined;
 }
 
+/// Diagnostics builds: a list's shaders or card copy write `[address,
+/// address + len)` of the fed heap (`Shadow::gpu_writes`). Copies fill bytes
+/// no announcement carried (a cut's pad, a gap between two copies) from
+/// title memory, over what the card wrote there: sound only where the card
+/// writes nothing, outside its own ranges ([`cards_own`]). Says once where
+/// such a write lies outside them, once the hooks have told them; checked
+/// while the feed's lock is free (it never waits for it).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn card_writes(address: usize, len: usize) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if SAID.load(Ordering::Relaxed) {
+        return;
+    }
+    let (start, end) = (
+        RANGE[0].load(Ordering::Acquire) as usize,
+        RANGE[1].load(Ordering::Acquire) as usize,
+    );
+    let feed = match FEED.try_lock() {
+        Ok(feed) => feed,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    // Not before the hooks have told the card's own ranges.
+    if feed.cards_own.is_empty() {
+        return;
+    }
+    let Some((a, b)) = outside_own(address, len, start, end, &feed.cards_own) else {
+        return;
+    };
+    drop(feed);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            "the fed graphics heap: the card writes {a:#x}..{b:#x}, outside the ranges it alone writes; copies that fill pads and gaps from title memory may write over it (said once)"
+        );
+    }
+}
+
+/// The first part of `[address, address + len)` inside the heap `[start,
+/// end)` and outside the card's own ranges `own` ([`card_writes`]).
+#[cfg(feature = "diagnostics")]
+fn outside_own(
+    address: usize,
+    len: usize,
+    start: usize,
+    end: usize,
+    own: &[(usize, usize)],
+) -> Option<(usize, usize)> {
+    let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+    outside(from, to, own).iter().next().copied()
+}
+
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
 /// and pools, as the hooks know them): the check reports the bytes that
 /// differ by them. The hooks tell it at each frame flip.
@@ -2873,5 +2924,36 @@ mod tests {
             .unwrap();
         assert_eq!(spans(&before), vec![(0x20, 0x40, 0), (0x00, 0x10, 0x20)]);
         QUEUED.store(false, Ordering::Release);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_card_write_is_said_only_where_it_lies_in_the_heap_outside_the_card_own() {
+        let (start, end) = (0x1000, 0x2000);
+        let own = [(0x1100, 0x1200), (0x1400, 0x1500)];
+        // Inside the card's own ranges, or wholly outside the heap: nothing.
+        assert_eq!(outside_own(0x1100, 0x100, start, end, &own), None);
+        assert_eq!(outside_own(0x1400, 0x80, start, end, &own), None);
+        assert_eq!(outside_own(0x800, 0x800, start, end, &own), None);
+        assert_eq!(outside_own(0x2000, 0x10, start, end, &own), None);
+        // Its first part outside them, cut to the heap.
+        assert_eq!(
+            outside_own(0x10F0, 0x20, start, end, &own),
+            Some((0x10F0, 0x1100))
+        );
+        assert_eq!(
+            outside_own(0x1180, 0x300, start, end, &own),
+            Some((0x1200, 0x1400))
+        );
+        assert_eq!(
+            outside_own(0x1F00, 0x200, start, end, &own),
+            Some((0x1F00, 0x2000))
+        );
+        assert_eq!(
+            outside_own(0xF00, 0x110, start, end, &own),
+            Some((0x1000, 0x1010))
+        );
+        // The heap not yet made (an empty range): nothing.
+        assert_eq!(outside_own(0x1000, 0x10, 0, 0, &own), None);
     }
 }
