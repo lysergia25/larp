@@ -551,8 +551,8 @@ fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
 
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]): `10 GiB` on native Windows (unchanged) and `16 GiB` under
-/// Wine/Proton, where unshared alias render targets and buffers on 12–16 GiB
-/// discrete GPUs waste ~1.5–2.5 GiB of VRAM at 1440p+ Series X settings under
+/// Wine/Proton, where unshared alias render targets and buffers on 12-16 GiB
+/// discrete GPUs waste ~1.5-2.5 GiB of VRAM at 1440p+ Series X settings under
 /// vkd3d-proton. Still overridable on either platform via `LARP_ALIAS_SHARE=0|1`.
 const SHARE_UNDER: u64 = 10 << 30;
 const SHARE_UNDER_WINE: u64 = 16 << 30;
