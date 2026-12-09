@@ -3438,21 +3438,38 @@ fn headless_adapters_are_named_by_their_description() {
     assert_ne!(identity.adapter, other_identity.adapter);
 }
 
+/// The switch that says whether point samples are read as texel loads, whatever the host.
+const POINT_LOADS: &str = "LARP_SHADER_POINT_LOADS";
+
 /// Whether point samples are read as texel loads (`larp_shader::emit::set_host_point_loads`):
-/// under Wine on NVIDIA (`VendorId == 0x10de`) only, the one place the broken read was seen.
-/// AMD/RADV and Intel under Proton keep the sample until a run there shows the same.
-fn point_loads_wanted(wine: bool, vendor: u32) -> bool {
-    wine && vendor == 0x10de
+/// what [`POINT_LOADS`] says (`1` or `0`), else under Wine on NVIDIA (`VendorId == 0x10de`)
+/// only, the one place the broken read was seen. AMD/RADV and Intel under Proton keep the
+/// sample until a run there shows the same.
+fn point_loads_wanted(wine: bool, vendor: u32, said: Option<&str>) -> bool {
+    match said {
+        Some("1") => true,
+        Some("0") => false,
+        _ => wine && vendor == 0x10de,
+    }
 }
 
 #[cfg(test)]
 #[test]
 fn point_loads_only_under_wine_on_nvidia() {
-    assert!(point_loads_wanted(true, 0x10de));
-    assert!(!point_loads_wanted(false, 0x10de));
-    assert!(!point_loads_wanted(true, 0x1002));
-    assert!(!point_loads_wanted(true, 0x8086));
-    assert!(!point_loads_wanted(true, 0));
+    assert!(point_loads_wanted(true, 0x10de, None));
+    assert!(!point_loads_wanted(false, 0x10de, None));
+    assert!(!point_loads_wanted(true, 0x1002, None));
+    assert!(!point_loads_wanted(true, 0x8086, None));
+    assert!(!point_loads_wanted(true, 0, None));
+}
+
+#[cfg(test)]
+#[test]
+fn point_loads_follow_the_switch_both_ways() {
+    assert!(!point_loads_wanted(true, 0x10de, Some("0")));
+    assert!(point_loads_wanted(false, 0x10de, Some("1")));
+    assert!(point_loads_wanted(true, 0x1002, Some("1")));
+    assert!(!point_loads_wanted(false, 0x8086, Some("0")));
 }
 
 fn create() -> windows::core::Result<Host> {
@@ -3703,10 +3720,14 @@ fn create() -> windows::core::Result<Host> {
         // Under Wine (vkd3d-proton) on NVIDIA a 2D sample at level 0 through a point, clamp
         // immediate sampler is read as the texel load it amounts to (`set_host_point_loads`).
         let vendor = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map_or(0, |d| d.VendorId);
-        let point_loads = point_loads_wanted(!native, vendor);
+        let said = larp_core::switch::word(POINT_LOADS, &["0", "1"]);
+        let point_loads = point_loads_wanted(!native, vendor, said);
         larp_shader::emit::set_host_point_loads(point_loads);
-        if !native {
-            tracing::info!(on = point_loads, "host device: point samples read as texel loads");
+        if !native || said.is_some() {
+            tracing::info!(
+                on = point_loads,
+                "host device: point samples read as texel loads ({POINT_LOADS}=0 or 1 overrides)"
+            );
         }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
