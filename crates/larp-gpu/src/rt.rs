@@ -2244,13 +2244,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
         let compact = (mode == COMPACT)
             .then(|| {
-                // (its compacted size was answered as its full size)
-                if keeps_whole(from.updatable) {
-                    C[C_COMPACT_WHOLE].fetch_add(1, Ordering::Relaxed);
-                    return None;
-                }
-                if !from.compactable {
-                    C[C_COMPACT_UNFLAGGED].fetch_add(1, Ordering::Relaxed);
+                if let Some(why) = made_as_clone(from.compactable, keeps_whole(from.updatable)) {
+                    C[why].fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
                 let n = from.compacted_size();
@@ -3518,6 +3513,19 @@ const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALL
 /// keep the memory compaction saves until the fault is shown there.
 fn kept_whole(updatable: bool, wine: bool, nvidia: bool) -> bool {
     updatable && wine && nvidia
+}
+
+/// Why a compaction copy of a source is made as a clone, as the counter it is counted in
+/// (`compactable`: built with `ALLOW_COMPACTION`; `whole`: kept whole, [`kept_whole`]); `None`:
+/// it compacts, to the size the card wrote.
+fn made_as_clone(compactable: bool, whole: bool) -> Option<usize> {
+    if whole {
+        Some(C_COMPACT_WHOLE)
+    } else if !compactable {
+        Some(C_COMPACT_UNFLAGGED)
+    } else {
+        None
+    }
 }
 
 /// [`kept_whole`] on this host; said once.
@@ -5302,7 +5310,19 @@ mod live_parts_tests {
 
 #[cfg(test)]
 mod kept_whole_tests {
-    use super::kept_whole;
+    use super::{C_COMPACT_UNFLAGGED, C_COMPACT_WHOLE, kept_whole, made_as_clone};
+
+    #[test]
+    fn a_compaction_copy_of_a_source_kept_whole_is_a_clone_and_of_another_it_compacts() {
+        assert_eq!(made_as_clone(true, true), Some(C_COMPACT_WHOLE));
+        assert_eq!(made_as_clone(true, false), None);
+    }
+
+    #[test]
+    fn a_compaction_copy_of_a_source_without_allow_compaction_is_counted_as_that_kept_whole_or_not() {
+        assert_eq!(made_as_clone(false, false), Some(C_COMPACT_UNFLAGGED));
+        assert_eq!(made_as_clone(false, true), Some(C_COMPACT_UNFLAGGED));
+    }
 
     #[test]
     fn on_nvidia_under_wine_a_structure_that_takes_updates_is_kept_whole() {
