@@ -646,8 +646,9 @@ impl Feed {
 
     /// `[at, reach)`: heap offsets of the copy about to be queued, its pad
     /// included. Where it begins before the end of the copy queued last
-    /// (inside it, or before it) and reaches that end, that copy's pad is cut back to end where the next begins (or
-    /// where its announced bytes end). Else both would write the pad's
+    /// (inside it, or before it) and reaches that end, that copy's pad is
+    /// cut back to end where the next begins (or where its announced bytes
+    /// end). Else both would write the pad's
     /// bytes, and the copy queue runs copies that write one byte in runs of
     /// their own, a barrier between each (`crate::host`'s `copy_runs`). A
     /// next copy that ends short of it leaves it whole: the bytes past it
@@ -2848,7 +2849,8 @@ mod tests {
     ///
     /// # Safety
     ///
-    /// `upload` outlives the feed: its pieces are written through a pointer
+    /// `upload` outlives the feed, and is not otherwise read or written while
+    /// the feed may still queue: its pieces are written through a pointer
     /// into it.
     unsafe fn feed_with_a_pad(
         start: usize,
@@ -2863,13 +2865,14 @@ mod tests {
             cards_own: Vec::new(),
             #[cfg(feature = "diagnostics")]
             regions: Vec::new(),
+            // With diagnostics, queued through the check's model too.
             #[cfg(feature = "diagnostics")]
-            model: None,
+            model: Some(vec![0; heap]),
             #[cfg(feature = "diagnostics")]
             follow: Follow::new(),
         };
         assert_eq!(Staging::piece(0x14), 0x20, "pieces on 16 bytes");
-        // SAFETY: `upload` outlives the feed (this function's contract).
+        // SAFETY: this function's contract.
         let made = unsafe { crate::staging::Made::over(buffer.clone(), upload) };
         feed.queue(
             start,
@@ -2932,7 +2935,8 @@ mod tests {
         let title = vec![0u8; heap];
         let start = title.as_ptr() as usize;
         let (mut upload, buffer, card) = (vec![0u8; 16 << 20], inert_buffer(), inert_buffer());
-        // SAFETY: `upload` is declared before `feed`, so it outlives it.
+        // SAFETY: `upload` is declared before `feed`, so it outlives it, and
+        // nothing else touches it.
         let mut feed = unsafe { feed_with_a_pad(start, heap, &buffer, &mut upload) };
         for &(from, to) in ranges {
             feed.queue(start, start + heap, start + from, start + to, &mut None)
@@ -2963,9 +2967,9 @@ mod tests {
             (vec![(0x20, 0x34, 0), (0x10, 0x60, 0x20)], 1)
         );
         // Over the first's announced bytes, or ending where its pad begins
-        // (its own pad, where it has one, then over the first's): the first's pad goes, its
-        // bytes stay. The title announced them twice: two copies, as without
-        // pads.
+        // (its own pad, where it has one, then over the first's): the
+        // first's pad goes, its bytes stay. The title announced them twice:
+        // two copies, as without pads.
         assert_eq!(
             after_a_pad(0x30, 0x40, 0x100),
             (vec![(0x20, 0x34, 0), (0x30, 0x40, 0x20)], 2)
@@ -2995,7 +2999,8 @@ mod tests {
         let title: Vec<u8> = (0..0x100u32).map(|i| i as u8).collect();
         let start = title.as_ptr() as usize;
         let (mut upload, buffer, card) = (vec![0u8; 16 << 20], inert_buffer(), inert_buffer());
-        // SAFETY: `upload` is declared before `joined`, so it outlives it.
+        // SAFETY: `upload` is declared before `joined`, so it outlives it,
+        // and is read only once `joined` is dropped.
         let mut joined = unsafe { feed_with_a_pad(start, title.len(), &buffer, &mut upload) };
         let heap_end = start + title.len();
         joined
@@ -3014,6 +3019,7 @@ mod tests {
             .unwrap();
         assert_eq!(spans(&joined), vec![(0x20, 0x50, 0), (0x46, 0x48, 0x30)]);
         // What went up for the joined copy (the second lies past it).
+        drop(joined);
         assert_eq!(&upload[..0x30], &title[0x20..0x50]);
 
         // Past the pad, or before the first: the pad stays.
@@ -3075,7 +3081,8 @@ mod tests {
         let start = title.as_ptr() as usize;
         let (mut upload, mut more) = (vec![0u8; 16 << 20], vec![0u8; 16 << 20]);
         let buffer = inert_buffer();
-        // SAFETY: `upload` is declared before `feed`, so it outlives it.
+        // SAFETY: `upload` is declared before `feed`, so it outlives it, and
+        // nothing else touches it.
         let mut feed = unsafe { feed_with_a_pad(start, title.len(), &buffer, &mut upload) };
         let heap_end = start + title.len();
         // A buffer of its own is wanted (more than an arena piece): nothing
@@ -3089,7 +3096,8 @@ mod tests {
         assert_eq!(spans(&feed), vec![(0x20, 0x40, 0)]);
         // Retried as an arena piece (the arena made is a spare: the current one
         // has room): the pad is cut then.
-        // SAFETY: `more` outlives `feed`, which holds the arena.
+        // SAFETY: `more` outlives `feed`, which holds the arena, and nothing
+        // else touches it.
         let made = unsafe { crate::staging::Made::over(buffer.clone(), &mut more) };
         feed.queue(start, heap_end, start + 0x34, start + 0x48, &mut Some(made))
             .ok()
