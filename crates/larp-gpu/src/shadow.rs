@@ -2245,6 +2245,10 @@ impl Shadow {
     /// shortcut: what shaders wrote is found by keeping the range's bytes
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
+    ///
+    /// Every write of the card into the fed heap is declared here: its check
+    /// that the card writes only its own ranges (`crate::heapfeed`'s
+    /// `card_writes`) sees no other.
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");

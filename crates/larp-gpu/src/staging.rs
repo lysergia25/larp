@@ -262,14 +262,14 @@ pub(crate) struct Made {
 
 #[cfg(test)]
 impl Made {
-    /// An arena over `len` bytes of the caller's memory at `data` (at least
-    /// an arena's), with `buffer` as its upload buffer: for tests that make
-    /// no D3D12 call on it.
-    pub(crate) fn over(buffer: ID3D12Resource, data: *mut u8, len: usize) -> Made {
-        assert!(len as u64 >= ARENA, "an arena's bytes");
+    /// An arena over `memory` (at least an arena's bytes, which the caller
+    /// keeps while the arena is cut from), with `buffer` as its upload
+    /// buffer: for tests that make no D3D12 call on it.
+    pub(crate) fn over(buffer: ID3D12Resource, memory: &mut [u8]) -> Made {
+        assert!(memory.len() as u64 >= ARENA, "an arena's bytes");
         Made {
             buffer,
-            data,
+            data: memory.as_mut_ptr(),
             own: false,
             len: ARENA,
         }

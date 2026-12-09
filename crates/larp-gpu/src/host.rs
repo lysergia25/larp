@@ -632,11 +632,38 @@ mod copy_stream;
 /// own: no two alias). A copy all of whose bytes later copies write is left
 /// out (those hold later bytes); a copy that writes a byte an earlier copy
 /// of the run writes begins the next run, which the queue runs after it.
-pub(crate) fn copy_runs(copies: &[CopyRef<'_>]) -> Vec<Vec<usize>> {
+fn copy_runs(copies: &[CopyRef<'_>]) -> Vec<Vec<usize>> {
     copy_runs_core(copies.len(), |i| {
         let c = &copies[i];
         (c.to.as_raw() as usize, c.at, c.len)
     })
+}
+
+/// Copy `i` of `copies` as the copy queue's plan reads it: destination and
+/// source, offsets, length and class ([`copy_stream::Info`]).
+fn copy_info(copies: &[CopyRef<'_>], i: usize) -> copy_stream::Info {
+    let c = &copies[i];
+    (
+        c.to.as_raw() as usize,
+        c.from.as_raw() as usize,
+        c.at,
+        c.offset,
+        c.len,
+        c.class as usize,
+    )
+}
+
+/// The copy queue's runs of `copies` ([`Host::copy_send_refs`]): the copies
+/// as they are where they are in order and apart, else [`copy_runs`].
+fn copy_plan(copies: &[CopyRef<'_>]) -> copy_stream::Runs {
+    copy_stream::prepare(copies.len(), |i| copy_info(copies, i), || copy_runs(copies))
+}
+
+/// How many runs the copy queue sends `copies` in ([`copy_plan`]): a barrier
+/// between each.
+#[cfg(test)]
+pub(crate) fn copy_queue_runs(copies: &[CopyRef<'_>]) -> usize {
+    copy_plan(copies).len()
 }
 
 #[derive(Default)]
@@ -8626,11 +8653,8 @@ impl Host {
             return;
         }
         let opt = crate::perf_flags::opt_copy_batch();
-        let info = |i: usize| {
-            let c = &copies[i];
-            (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
-        };
-        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        let info = |i: usize| copy_info(copies, i);
+        let mut runs = copy_plan(copies);
         let count = runs.len();
         if count == 0 {
             return;
