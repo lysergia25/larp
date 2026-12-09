@@ -2246,8 +2246,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
         let compact = (mode == COMPACT)
             .then(|| {
-                let whole = keeps_whole(from.updatable);
-                if let Some(why) = AsClone::of(from.compactable, whole) {
+                if let Some(why) = AsClone::of(from.compactable, || keeps_whole(from.updatable)) {
                     why.count();
                     return None;
                 }
@@ -3338,7 +3337,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // One kept whole ([`kept_whole`]), built in full or updated: its compacted size is
             // its full size (the prebuild's), written here and not asked of the card, so the
             // title sizes its compaction copy's destination to that and the copy is a clone.
-            if let (true, Some((p, s))) = (sized_here(flags), &slot) {
+            if let (true, Some((p, s))) = (sized_here(slot.is_some(), flags, keeps_whole), &slot) {
                 // SAFETY: the mapping of the call's post-build buffer, a qword a compactable
                 // build; no query writes this one, and it is written under the map's lock
                 // before `put` below (a compaction copy reads it from the map).
@@ -3479,7 +3478,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 Err(offset) => base + offset,
             };
             let info = slot
-                .filter(|_| !sized_here(desc.Inputs.Flags.0 as u32))
+                .filter(|_| !sized_here(true, desc.Inputs.Flags.0 as u32, keeps_whole))
                 .map(
                     |s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                         DestBuffer: post_gpu + 8 * u64::from(s),
@@ -3522,10 +3521,12 @@ fn kept_whole(updatable: bool, wine: bool, nvidia: bool) -> bool {
     updatable && wine && nvidia
 }
 
-/// Whether a compactable build with these flags has its compacted size written by the CPU,
-/// so no post-build query is attached to it: one kept whole ([`kept_whole`]).
-fn sized_here(flags: u32) -> bool {
-    keeps_whole(flags & ALLOW_UPDATE != 0)
+/// Whether a build with these flags has its compacted size written by the CPU, so no
+/// post-build query is attached to it: one with a compacted size's qword (`slot`) that is kept
+/// whole (`whole`, given whether it takes updates: [`keeps_whole`]).
+fn sized_here(slot: bool, flags: u32, whole: impl FnOnce(bool) -> bool) -> bool {
+    let whole = whole(flags & ALLOW_UPDATE != 0);
+    slot && whole
 }
 
 /// Why a compaction copy is made as a clone, each counted.
@@ -3539,9 +3540,10 @@ enum AsClone {
 
 impl AsClone {
     /// Why a compaction copy of a source is made as a clone (`compactable`: built with
-    /// `ALLOW_COMPACTION`; `whole`: kept whole, [`keeps_whole`]); `None`: it compacts, to the
-    /// size the card wrote.
-    fn of(compactable: bool, whole: bool) -> Option<Self> {
+    /// `ALLOW_COMPACTION`; `whole`: whether it is kept whole, [`keeps_whole`]); `None`: it
+    /// compacts, to the size the card wrote.
+    fn of(compactable: bool, whole: impl FnOnce() -> bool) -> Option<Self> {
+        let whole = whole();
         if !compactable {
             Some(Self::Unflagged)
         } else if whole {
@@ -5343,18 +5345,49 @@ mod live_parts_tests {
 
 #[cfg(test)]
 mod kept_whole_tests {
-    use super::{AsClone, kept_whole};
+    use std::cell::Cell;
+
+    use super::{ALLOW_UPDATE, AsClone, kept_whole, sized_here};
 
     #[test]
     fn a_compaction_copy_of_a_source_kept_whole_is_a_clone_and_of_one_not_it_compacts() {
-        assert_eq!(AsClone::of(true, true), Some(AsClone::Whole));
-        assert_eq!(AsClone::of(true, false), None);
+        assert_eq!(AsClone::of(true, || true), Some(AsClone::Whole));
+        assert_eq!(AsClone::of(true, || false), None);
     }
 
     #[test]
     fn an_unflagged_source_is_counted_unflagged_kept_whole_or_not() {
-        assert_eq!(AsClone::of(false, false), Some(AsClone::Unflagged));
-        assert_eq!(AsClone::of(false, true), Some(AsClone::Unflagged));
+        assert_eq!(AsClone::of(false, || false), Some(AsClone::Unflagged));
+        assert_eq!(AsClone::of(false, || true), Some(AsClone::Unflagged));
+    }
+
+    #[test]
+    fn a_compaction_copy_of_an_unflagged_source_never_asks_whether_it_is_kept_whole() {
+        let asked = Cell::new(false);
+        let whole = || {
+            asked.set(true);
+            true
+        };
+        assert_eq!(AsClone::of(false, whole), Some(AsClone::Unflagged));
+        assert!(!asked.get());
+    }
+
+    #[test]
+    fn a_build_with_no_compacted_size_qword_never_asks_whether_it_is_kept_whole() {
+        let asked = Cell::new(false);
+        let whole = |_| {
+            asked.set(true);
+            true
+        };
+        assert!(!sized_here(false, ALLOW_UPDATE, whole));
+        assert!(!asked.get());
+    }
+
+    #[test]
+    fn a_build_with_a_qword_is_sized_here_exactly_when_it_is_kept_whole() {
+        assert!(sized_here(true, ALLOW_UPDATE, |updatable| updatable));
+        assert!(!sized_here(true, 0, |updatable| updatable));
+        assert!(!sized_here(true, ALLOW_UPDATE, |_| false));
     }
 
     #[test]
