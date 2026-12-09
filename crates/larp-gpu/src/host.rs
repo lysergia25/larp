@@ -11624,10 +11624,10 @@ impl Host {
         // graphics queue after the texture uploads either way.
         let early = crate::perf_flags::early_uploads();
         // Without copy batching the pieces' own uploads go first in either
-        // order: they use the pieces' table and tile mappings, the open
-        // objects the copies' table and their upload memory, so the two
-        // share nothing on the CPU, and the copy queue gets the pieces'
-        // copies first either way.
+        // order: they use the pieces' table, tile mappings and upload
+        // buffers, the open objects the host copies' table (`buffers()`) and
+        // the owned sends' upload memory, and both reach the copy queue in
+        // call order, the pieces' copies first.
         if !crate::perf_flags::opt_copy_batch() {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(&mut uploads);
