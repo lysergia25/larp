@@ -63,6 +63,7 @@ const AUX: &[&str] = &[
     "emit/loop_exit_tests.rs",
     "emit/rect.rs",
     "emit/validator.rs",
+    "ir/tests.rs",
 ];
 
 #[test]
