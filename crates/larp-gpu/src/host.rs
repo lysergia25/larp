@@ -7843,41 +7843,10 @@ fn hand_back(back: &[Declared]) {
     }
 }
 
-/// One step of a submission's uploads ahead of its lists ([`upload_steps`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UploadStep {
-    /// The pieces' uploads on their own ([`Host::pieces_send`]).
-    Pieces,
-    /// The texture events' and mip handles' uploads, on the graphics queue
-    /// ([`Host::texture_send`]).
-    Textures,
-    /// The buffer objects the lists used under an open write lock queue
-    /// their bytes ([`open_objects_send`]).
-    OpenObjects,
-    /// The copy queue's uploads, then the copy fence's signal
-    /// ([`Host::copies_send`], [`Host::signal_copies`]).
-    Copies,
-}
-
-/// The order of a submission's uploads. With `early` the copy queue gets its
-/// uploads and its fence's signal before the texture uploads are recorded,
-/// so it runs beside them; every consumer still waits for that signal
-/// ([`Host::behind_copies`]). Without it the texture uploads come first. With
-/// `batch` (`LARP_OPT_COPY_BATCH`) the pieces' uploads are part of
-/// [`UploadStep::Copies`].
-fn upload_steps(early: bool, batch: bool) -> &'static [UploadStep] {
-    use UploadStep::{Copies, OpenObjects, Pieces, Textures};
-    match (early, batch) {
-        (true, true) => &[OpenObjects, Copies, Textures],
-        (true, false) => &[OpenObjects, Pieces, Copies, Textures],
-        (false, true) => &[Textures, OpenObjects, Copies],
-        (false, false) => &[Pieces, Textures, OpenObjects, Copies],
-    }
-}
-
-/// Buffer objects (`crate::bufobj`, diagnostics): the lists that used one
-/// while a write lock on it was open, against the lock now; and the check's
-/// sweep, once a frame.
+/// Queues the bytes of every buffer object (`crate::bufobj`) one of `runs`
+/// used while a write lock on it was open, for the copies that follow; and,
+/// with diagnostics, checks the lists' uses against the locks and runs the
+/// check's sweep, once a frame.
 ///
 /// An object a list used under an open write lock: the title wrote the bytes
 /// the list reads before it recorded the use, and the close that would send
@@ -7912,51 +7881,6 @@ fn open_objects_send(runs: &[&HostList]) {
     }
     #[cfg(feature = "diagnostics")]
     crate::bufobj::check::sweep();
-}
-
-#[cfg(test)]
-mod upload_steps_tests {
-    use super::UploadStep::{Copies, OpenObjects, Pieces, Textures};
-    use super::upload_steps;
-
-    #[test]
-    fn early_uploads_send_copies_and_signal_before_texture_uploads() {
-        assert_eq!(upload_steps(true, true), [OpenObjects, Copies, Textures]);
-        assert_eq!(
-            upload_steps(true, false),
-            [OpenObjects, Pieces, Copies, Textures]
-        );
-    }
-
-    #[test]
-    fn switched_off_sends_texture_uploads_first_as_before() {
-        assert_eq!(upload_steps(false, true), [Textures, OpenObjects, Copies]);
-        assert_eq!(
-            upload_steps(false, false),
-            [Pieces, Textures, OpenObjects, Copies]
-        );
-    }
-
-    #[test]
-    fn every_order_sends_each_upload_once_and_open_objects_before_copies() {
-        for early in [true, false] {
-            for batch in [true, false] {
-                let steps = upload_steps(early, batch);
-                let at = |s| steps.iter().position(|&x| x == s);
-                for s in [Textures, OpenObjects, Copies] {
-                    assert_eq!(
-                        steps.iter().filter(|&&x| x == s).count(),
-                        1,
-                        "{s:?} in {steps:?}"
-                    );
-                }
-                // Batching sends the pieces with the other copies.
-                assert_eq!(at(Pieces).is_some(), !batch, "{steps:?}");
-                // The open objects' bytes are queued for the copies that send them.
-                assert!(at(OpenObjects) < at(Copies), "{steps:?}");
-            }
-        }
-    }
 }
 
 /// Maximum total bytes of buffer copies inlined onto the `GRAPHICS` queue
@@ -8374,8 +8298,8 @@ impl Host {
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// `copy_send_refs` submission on the COPY queue with zero per-copy COM
     /// clones and batched retirement. Returns any readback-object uploads
-    /// (`owned`) for the caller to submit on the GRAPHICS queue in their
-    /// original position after `texture_send` ([`Host::send_readback_owned`]).
+    /// (`owned`) for the caller to submit on the GRAPHICS queue after
+    /// `texture_send` ([`Host::send_readback_owned`]).
     fn small_and_heap_send(&self, number: u64, queue: usize) -> Vec<crate::shadow::OwnedSend> {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
@@ -8523,6 +8447,14 @@ impl Host {
         owned
     }
 
+    /// Textures of the title's events (`crate::texevents`) and the mip
+    /// handles' uploads: their copies ahead of submission `number`'s lists,
+    /// then the slots the events wrote ([`Host::texture_send`]).
+    fn textures_up(&self, number: u64) {
+        crate::submitzones::to(crate::submitzones::Place::TextureSend);
+        self.texture_send(number);
+    }
+
     /// Submission `number`'s copies to the copy queue (to `queue`'s graphics
     /// list instead where [`inline_small_copies`] allows): the pieces'
     /// uploads when copy batching is on, the taken buffers' and buffer
@@ -8554,6 +8486,8 @@ impl Host {
         if owned.is_empty() {
             return;
         }
+        let _zone = larp_tracy::zone!("send_readback_owned");
+        crate::submitzones::to(crate::submitzones::Place::SmallSend);
         self.graphics_send(crate::queues::SEND_READBACK, |t| {
             owned
                 .iter()
@@ -8599,6 +8533,8 @@ impl Host {
             }
             held.push(send.copy);
         }
+        // Until this submission has finished (it is counted started); an
+        // arena's piece is kept by its arena until then.
         if !retired_up.is_empty() {
             retire_release(retired_bytes, retired_up);
         }
@@ -11572,38 +11508,27 @@ impl Host {
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
-        // The uploads ahead of the lists, in the order `LARP_EARLY_UPLOADS`
-        // picks ([`upload_steps`]). Readback objects' bytes go to the
-        // graphics queue after the texture uploads in either order.
-        let mut readback_owned = Vec::new();
-        let steps = upload_steps(
-            crate::perf_flags::early_uploads(),
-            crate::perf_flags::opt_copy_batch(),
-        );
-        for step in steps {
-            match step {
-                UploadStep::Pieces => {
-                    crate::submitzones::to(crate::submitzones::Place::PiecesSend);
-                    self.pieces_send(this_submission);
-                }
-                UploadStep::Textures => {
-                    // Textures of the title's events (`crate::texevents`):
-                    // their copies ahead of this submission's lists, then the
-                    // slots the events wrote.
-                    crate::submitzones::to(crate::submitzones::Place::TextureSend);
-                    self.texture_send(this_submission);
-                }
-                UploadStep::OpenObjects => open_objects_send(runs),
-                UploadStep::Copies => {
-                    readback_owned = self.copies_send(this_submission, queue);
-                    self.signal_copies();
-                }
-            }
+        // The uploads ahead of the lists. With `LARP_EARLY_UPLOADS` (on by
+        // default) the copy queue gets its copies and its fence's signal
+        // before the texture uploads are recorded, so that it can run beside
+        // that work; the lists still go behind the signal
+        // ([`Host::behind_copies`]). Readback objects' bytes go to the
+        // graphics queue after the texture uploads either way.
+        let early = crate::perf_flags::early_uploads();
+        if !crate::perf_flags::opt_copy_batch() {
+            crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+            self.pieces_send(this_submission);
         }
-        if !readback_owned.is_empty() {
-            crate::submitzones::to(crate::submitzones::Place::SmallSend);
-            self.send_readback_owned(this_submission, readback_owned);
+        if !early {
+            self.textures_up(this_submission);
         }
+        open_objects_send(runs);
+        let readback_owned = self.copies_send(this_submission, queue);
+        self.signal_copies();
+        if early {
+            self.textures_up(this_submission);
+        }
+        self.send_readback_owned(this_submission, readback_owned);
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
