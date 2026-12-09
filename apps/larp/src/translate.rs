@@ -189,8 +189,11 @@ pub fn run(
     larp_shader::emit::set_host_nvidia(nvidia);
     // As the host does, but with no adapter to ask: point samples are loads when the switch
     // says `1` (`--pipelines` makes the host, which decides again).
-    let point_loads = larp_core::switch::word(larp_shader::emit::POINT_LOADS_SWITCH, &["0", "1"]);
-    larp_shader::emit::set_host_point_loads(point_loads == Some("1"));
+    let said = larp_core::switch::word(
+        larp_shader::emit::POINT_LOADS_SWITCH,
+        larp_shader::emit::POINT_LOADS_WORDS,
+    );
+    larp_shader::emit::set_host_point_loads(larp_shader::emit::point_loads_from(said, false));
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

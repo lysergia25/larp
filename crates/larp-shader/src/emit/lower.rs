@@ -2413,6 +2413,19 @@ pub fn set_host_max_wave(lanes: u32) {
 /// translate`.
 pub const POINT_LOADS_SWITCH: &str = "LARP_SHADER_POINT_LOADS";
 
+/// The words [`POINT_LOADS_SWITCH`] takes (`larp_core::switch::word`): `0` and `1`.
+pub const POINT_LOADS_WORDS: &[&str] = &["0", "1"];
+
+/// Whether point samples are read as texel loads, from what [`POINT_LOADS_SWITCH`] `said`
+/// (one of [`POINT_LOADS_WORDS`], or none) and the reader's `default` when it said nothing.
+pub fn point_loads_from(said: Option<&str>, default: bool) -> bool {
+    match said {
+        Some("1") => true,
+        Some("0") => false,
+        _ => default,
+    }
+}
+
 /// Whether level-0 samples through a point, clamp immediate sampler are read as texel loads
 /// (see [`set_host_point_loads`]).
 static HOST_POINT_LOADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -16810,6 +16823,15 @@ mod int_image_load_tests {
         // Texel offsets at v1, then x, y.
         let offset = point_clamp_names(&[], image_sample(IMAGE_SAMPLE_LZ_O, 1, 5, 1));
         assert!(is_sample(&offset), "{offset:?}");
+    }
+
+    #[test]
+    fn point_loads_follow_the_switch_both_ways() {
+        for default in [false, true] {
+            assert!(!super::point_loads_from(Some("0"), default));
+            assert!(super::point_loads_from(Some("1"), default));
+            assert_eq!(super::point_loads_from(None, default), default);
+        }
     }
 
     #[test]
