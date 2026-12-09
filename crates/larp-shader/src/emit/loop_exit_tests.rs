@@ -105,8 +105,58 @@ fn program() -> Vec<u32> {
     w
 }
 
+/// A nested pair of loops (see [`a_stuck_inner_loop_leaves_the_loop_around_it`]): loop O runs
+/// 8 passes; on each, loop I runs once, or never leaves by its own test on the lanes of
+/// [`program`]'s loop A. Each lane stores `I << 8 | O`, I counted over all of O's passes.
+fn nested_program() -> Vec<u32> {
+    let mut w = vec![
+        s_mov_b32(21, 5), // s21 = group id
+        s_mov_b32(5, inline(0)),
+    ];
+    // s_load_dwordx4 s[8:11], s[4:5], 0
+    w.extend([0x3D << 26 | 0x02 << 18 | 8 << 6 | 4 >> 1, 125 << 25]);
+    w.extend([
+        vop1_mov(1, inline(0)),                     // v1 = loop I count, all passes
+        vop1_mov(6, inline(0)),                     // v6 = loop O count
+        vop2(V_AND_B32, 2, inline(3), V),           // v2 = tid & 3
+        vop2(V_OR_B32, 2, 21, V + 2),               // v2 |= group
+        s_mov_b32(20, EXEC_LO),                     // s20 = exec
+        // O: header
+        vop2(V_ADD_NC_U32, 6, inline(1), V + 6),
+        s_mov_b32(22, EXEC_LO),                     // s22 = exec at I
+        // I: header
+        vop2(V_ADD_NC_U32, 1, inline(1), V + 1),
+        vopc(V_CMP_EQ_U32, inline(0), V + 2),       // stay while v2 == 0
+        s_and_b32(EXEC_LO, EXEC_LO, VCC_LO),
+        sopp(S_CBRANCH_EXECZ, 1),                   // -> I exit
+        sopp(S_BRANCH, -5),                         // I latch -> I header
+        // I exit
+        s_mov_b32(EXEC_LO, 22),
+        vopc(V_CMP_GT_U32, inline(8), V + 6),       // stay while 8 > v6
+        s_and_b32(EXEC_LO, EXEC_LO, VCC_LO),
+        sopp(S_CBRANCH_EXECZ, 1),                   // -> O exit
+        sopp(S_BRANCH, -12),                        // O latch -> O header
+        // O exit
+        s_mov_b32(EXEC_LO, 20),
+        vop2(V_LSHLREV_B32, 4, inline(8), V + 1),  // v4 = I << 8
+        vop2(V_OR_B32, 4, V + 4, V + 6),           // v4 |= O
+        vop1_mov(5, 21),                           // v5 = group
+        vop2(V_LSHLREV_B32, 5, inline(6), V + 5),  // v5 = group * 64
+        vop2(V_ADD_NC_U32, 5, V + 5, V),           // v5 += tid
+        vop2(V_LSHLREV_B32, 5, inline(2), V + 5),  // v5 *= 4
+    ]);
+    // buffer_store_dword v4, v5, s[8:11], 0 offen
+    w.extend([0xE000_0000 | 0x1C << 18 | 1 << 12, 0x80 << 24 | (8 >> 2) << 16 | 4 << 8 | 5]);
+    w.push(sopp(0x01, 0)); // s_endpgm
+    w
+}
+
 fn translate() -> HostShader {
-    let words = program();
+    translate_words(program())
+}
+
+/// `words` (a program of the shape of [`program`]) translated.
+fn translate_words(words: Vec<u32>) -> HostShader {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
@@ -329,6 +379,53 @@ fn loop_exit_flag_is_each_invocations_own() {
             got[0] >> 16,
             &got[..8]
         );
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device");
+}
+
+/// A lane stopped by the limit in an inner loop leaves the loop around it at that loop's next
+/// latch, and so runs the inner loop's limit once, not once a pass of the outer loop (limit x
+/// passes). `cargo test -p larp-shader --lib a_stuck_inner_loop -- --ignored`, with
+/// `LARP_LOOP_EXIT=1` where it is not the default (under Wine).
+#[test]
+#[ignore = "runs on the host GPU and WARP"]
+fn a_stuck_inner_loop_leaves_the_loop_around_it() {
+    assert!(super::loop_exit(), "LARP_LOOP_EXIT is off");
+    let shader = translate_words(nested_program());
+    // Validated where dxil.dll is, as the other GPU tests are.
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let host = match device(warp) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                continue;
+            }
+        };
+        let got = dispatch(&host, &shader).unwrap_or_else(|e| panic!("{label}: {e}"));
+        for (i, &w) in got.iter().enumerate() {
+            let (tid, group) = (i as u32 % THREADS, i as u32 / THREADS);
+            let (inner, outer) = (w >> 8, w & 0xFF);
+            if tid & 3 == 0 && group == 0 {
+                // one run of I to its limit, then O leaves at its first latch
+                assert!(
+                    (4095..=4097).contains(&inner) && outer == 1,
+                    "{label}: group {group} lane {tid}: I {inner} O {outer}, want I ~4096 O 1"
+                );
+            } else {
+                assert!(
+                    inner == 8 && outer == 8,
+                    "{label}: group {group} lane {tid}: I {inner} O {outer}, want I 8 O 8"
+                );
+            }
+        }
+        eprintln!("{label}: first words {:08x?}", &got[..8]);
         ran += 1;
     }
     assert!(ran > 0, "no SM 6.6 device");
