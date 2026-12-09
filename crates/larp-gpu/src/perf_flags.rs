@@ -140,7 +140,7 @@ mod tests {
 
     /// Unset, `1` and `on` keep the early order; `0`, `off`, `false`, `no`
     /// and an empty value record the texture uploads first. Each value in a
-    /// process of its own: the switch is read once.
+    /// process of its own: the switch is decided once per process.
     #[test]
     fn early_uploads_is_on_unless_switched_off() {
         match std::env::var(EARLY_EXPECT).as_deref() {
