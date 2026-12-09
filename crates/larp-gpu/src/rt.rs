@@ -3516,8 +3516,8 @@ const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALL
 /// #2426) once the title updates its compacted skinned structures every frame; other vendors
 /// keep the memory compaction saves until the fault is shown there. To retire it: on a
 /// vkd3d-proton or driver release that names a fix, make this false and run #2426's repro on
-/// NVIDIA under vkd3d-proton; with no Xid through the cut, remove it, [`keeps_whole`],
-/// [`sized_here`], [`AsClone::Whole`] and `C_COMPACT_WHOLE`.
+/// NVIDIA under vkd3d-proton; with no Xid through the cut, remove `kept_whole`, [`keeps_whole`],
+/// [`sized_here`], [`AsClone::Whole`], `C_COMPACT_WHOLE` and their uses.
 fn kept_whole(updatable: bool, wine: bool, nvidia: bool) -> bool {
     updatable && wine && nvidia
 }
@@ -3551,7 +3551,7 @@ impl AsClone {
         }
     }
 
-    /// A copy made as a clone for this.
+    /// A compaction copy made as a clone for this reason.
     fn count(self) {
         let at = match self {
             Self::Unflagged => C_COMPACT_UNFLAGGED,
