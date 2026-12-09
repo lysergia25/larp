@@ -44,6 +44,29 @@ jobs:
         if: steps.check.outputs.mode != 'local'
         uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
 
+      # The build cache's key hashes every installed Rust toolchain, so only
+      # the pinned one (rust-toolchain.toml) is left: a runner image update
+      # then does not change the key. fork-cache-warm.yml on main repeats
+      # this step and the next: the keys match only while they agree.
+      - name: Install the Rust toolchain
+        if: steps.check.outputs.mode != 'local'
+        run: |
+          rustup toolchain install
+          keep="$(rustup show active-toolchain | cut -d' ' -f1)"
+          rustup toolchain list --quiet | { grep -vx "$keep" || true; } | xargs -r -n1 rustup toolchain uninstall
+          rustup toolchain list
+
+      # Dependencies and the cargo-xwin SDK, from the cache the warm workflow
+      # saves on main (a play-* branch reads main's caches, not other
+      # play-* branches'). Never saved here: no later run could read it.
+      - name: Restore the Rust build cache
+        if: steps.check.outputs.mode != 'local'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: fork-build
+          cache-directories: ~/.cache/cargo-xwin
+          save-if: false
+
       # Only the build tools of the flake's devShell, from its locked nixpkgs
       # (the devShell also carries the runtime: umu-launcher, winetricks). The
       # flake is read from a copy: the checkout is shallow.
