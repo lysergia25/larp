@@ -7843,6 +7843,91 @@ fn hand_back(back: &[Declared]) {
     }
 }
 
+/// A submission's copies to the copy queue and the lists that may read
+/// them, ordered by types. Copies go to the copy queue only through a
+/// submission's [`Uploads`](copy_order::Uploads); [`Host::signal_copies`]
+/// ends it in a [`Signalled`](copy_order::Signalled); and a host queue's
+/// lists are sent only with a [`Behind`](copy_order::Behind) for that queue,
+/// which [`Host::behind_copies`] makes from the `Signalled`. So no copy of a
+/// submission can be sent once its lists may run, and no list is sent before
+/// its queue waits for every copy sent ahead of it. Sends that read nothing
+/// the copy queue writes say so with [`Behind::reads_no_copies`](copy_order::Behind::reads_no_copies).
+pub(crate) mod copy_order {
+    use super::Host;
+
+    /// The upload phase of one host submission: its copies to the copy
+    /// queue go through it ([`Host::copy_send_refs`]), tagged with its
+    /// number, until [`Host::signal_copies`] takes it.
+    #[must_use = "a submission's uploads end in Host::signal_copies"]
+    pub(crate) struct Uploads {
+        number: u64,
+    }
+
+    impl Uploads {
+        /// Starts submission `active`'s uploads: one per started submission.
+        pub(super) fn start(active: super::ActiveGuard) -> Uploads {
+            Uploads {
+                number: active.advance_started(),
+            }
+        }
+
+        /// An upload phase of a made-up submission number, for tests that
+        /// drive the copy queue without a submission.
+        #[cfg(test)]
+        pub(super) fn for_test(number: u64) -> Uploads {
+            Uploads { number }
+        }
+
+        /// The submission's number ([`super::STARTED`]).
+        pub(crate) fn number(&self) -> u64 {
+            self.number
+        }
+    }
+
+    /// The copy fence is signalled behind every copy of an ended upload
+    /// phase: what [`Host::behind_copies`] makes a queue wait for.
+    #[must_use = "a submission's lists are sent behind its copies (Host::behind_copies)"]
+    pub(crate) struct Signalled(());
+
+    /// Host queue `queue` runs nothing sent to it from here on before the
+    /// copies it was made behind: what sending lists to it takes
+    /// ([`Host::send_lists`], [`Host::send_groups`]).
+    pub(crate) struct Behind {
+        queue: usize,
+    }
+
+    impl Behind {
+        /// For lists that read and write nothing the copy queue writes
+        /// (buffers in the card's memory that take uploads): they need not
+        /// wait for it. Each use names why at its call site.
+        pub(super) fn reads_no_copies(queue: usize) -> Behind {
+            Behind { queue }
+        }
+
+        /// The host queue it orders.
+        pub(super) fn queue(&self) -> usize {
+            self.queue
+        }
+    }
+
+    impl Host {
+        /// Ends `uploads`: the copy fence signalled behind every copy sent
+        /// so far ([`Host::signal_sent_copies`]).
+        pub(crate) fn signal_copies(&self, uploads: Uploads) -> Signalled {
+            let Uploads { number: _ } = uploads;
+            self.signal_sent_copies();
+            Signalled(())
+        }
+
+        /// Host queue `queue` goes behind every copy sent so far
+        /// ([`Host::behind_sent_copies`]).
+        pub(crate) fn behind_copies(&self, _signalled: &Signalled, queue: usize) -> Behind {
+            self.behind_sent_copies(queue);
+            Behind { queue }
+        }
+    }
+}
+
 /// Queues the bytes of every buffer object (`crate::bufobj`) one of `runs`
 /// used while a write lock on it was open, for the copies that follow; and,
 /// with diagnostics, checks the lists' uses against the locks and runs the
@@ -8300,7 +8385,12 @@ impl Host {
     /// clones and batched retirement. Returns any readback-object uploads
     /// (`owned`) for the caller to submit on the GRAPHICS queue after
     /// `texture_send` ([`Host::send_readback_owned`]).
-    fn small_and_heap_send(&self, number: u64, queue: usize) -> Vec<crate::shadow::OwnedSend> {
+    fn small_and_heap_send(
+        &self,
+        uploads: &mut copy_order::Uploads,
+        queue: usize,
+    ) -> Vec<crate::shadow::OwnedSend> {
+        let number = uploads.number();
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
@@ -8376,7 +8466,7 @@ impl Host {
                     // Fallback if inline list creation failed: ensure copy_queue orders after sparse::send.
                     self.copies_behind_tiles();
                 }
-                self.copy_send_refs(number, &copies);
+                self.copy_send_refs(uploads, &copies);
             }
             drop(copies);
             if !pieces.is_empty() {
@@ -8413,7 +8503,8 @@ impl Host {
     /// Sends non-readback taken-buffer/buffer-object uploads on the COPY queue
     /// and returns any pending readback-object uploads for
     /// [`Host::send_readback_owned`].
-    fn small_send(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
+    fn small_send(&self, uploads: &mut copy_order::Uploads) -> Vec<crate::shadow::OwnedSend> {
+        let number = uploads.number();
         let _zone = larp_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
         if owned.is_empty() {
@@ -8432,7 +8523,7 @@ impl Host {
                     len: send.len,
                 })
                 .collect();
-            self.copy_send(number, &copies);
+            self.copy_send(uploads, &copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
@@ -8460,13 +8551,17 @@ impl Host {
     /// uploads when copy batching is on, the taken buffers' and buffer
     /// objects' bytes, and the fed heap's. Returns the readback objects'
     /// uploads, which go to the graphics queue ([`Host::send_readback_owned`]).
-    fn copies_send(&self, number: u64, queue: usize) -> Vec<crate::shadow::OwnedSend> {
+    fn copies_send(
+        &self,
+        uploads: &mut copy_order::Uploads,
+        queue: usize,
+    ) -> Vec<crate::shadow::OwnedSend> {
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::perf_flags::opt_copy_batch() {
-            return self.small_and_heap_send(number, queue);
+            return self.small_and_heap_send(uploads, queue);
         }
         let readback_owned = if crate::shadow::owned_sends_waiting() {
-            self.small_send(number)
+            self.small_send(uploads)
         } else {
             Vec::new()
         };
@@ -8474,7 +8569,7 @@ impl Host {
         // queued them: to the copy queue, and this submission's lists behind
         // them where they are sent ([`Host::behind_copies`]).
         if crate::heapfeed::queued() {
-            crate::heapfeed::send(self, number);
+            crate::heapfeed::send(self, uploads);
         }
         readback_owned
     }
@@ -8585,7 +8680,7 @@ impl Host {
     /// are used again once submission `number` has finished; what they read
     /// and write (the upload buffers and the destinations) is the caller's
     /// to keep until then.
-    pub(crate) fn copy_send(&self, number: u64, copies: &[CopyUp]) {
+    pub(crate) fn copy_send(&self, uploads: &mut copy_order::Uploads, copies: &[CopyUp]) {
         if copies.is_empty() {
             return;
         }
@@ -8600,7 +8695,7 @@ impl Host {
                 len: c.len,
             })
             .collect();
-        self.copy_send_refs(number, &refs);
+        self.copy_send_refs(uploads, &refs);
     }
 
     /// Records small non-readback copies directly onto the `GRAPHICS` queue
@@ -8671,7 +8766,8 @@ impl Host {
         true
     }
 
-    pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
+    pub(crate) fn copy_send_refs(&self, uploads: &mut copy_order::Uploads, copies: &[CopyRef<'_>]) {
+        let number = uploads.number();
         let _zone = larp_tracy::zone!("copy_send");
         if copies.is_empty() {
             return;
@@ -8769,7 +8865,7 @@ impl Host {
     /// work so [`Host::copy_queue`] can advance and signal concurrently with
     /// CPU submission preparation. Called under the submission lock, as
     /// [`Host::copy_send`] is.
-    fn signal_copies(&self) {
+    fn signal_sent_copies(&self) {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
@@ -8790,8 +8886,8 @@ impl Host {
     /// Called under the submission lock, as [`Host::copy_send`] is; taken
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
-    fn behind_copies(&self, queue: usize) {
-        self.signal_copies();
+    fn behind_sent_copies(&self, queue: usize) {
+        self.signal_sent_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
         if value <= waited[queue] {
@@ -8824,7 +8920,7 @@ impl Host {
     /// so far go out first here, which holds those of every copy taken (a
     /// piece takes its chunks before its bytes are queued), and the copy
     /// queue goes behind them ([`Host::copies_behind_tiles`]).
-    fn pieces_send(&self, number: u64) {
+    fn pieces_send(&self, uploads: &mut copy_order::Uploads) {
         let _zone = larp_tracy::zone!("pieces_send");
         let copies = crate::pieces::take();
         if copies.is_empty() {
@@ -8832,7 +8928,7 @@ impl Host {
         }
         crate::sparse::send(self);
         self.copies_behind_tiles();
-        self.copy_send(number, &copies);
+        self.copy_send(uploads, &copies);
         crate::pieces::sent(&copies);
         // Until this submission has finished (it is counted started), whose
         // queue runs behind the copies: the upload memory, and the buffer
@@ -9412,7 +9508,13 @@ impl Host {
     /// `flown`: the submission is sent ahead with [`late`]. Its compare
     /// then stores the hashes it makes (see [`flagged_pieces`] and
     /// `crate::shadow`'s notes on the relay).
-    fn card_before(&self, _runs: &[&HostList], back: &[Declared], flown: bool) -> Option<CardPlan> {
+    fn card_before(
+        &self,
+        _runs: &[&HostList],
+        back: &[Declared],
+        flown: bool,
+        copies_signalled: &copy_order::Signalled,
+    ) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy in card memory.
@@ -9494,7 +9596,7 @@ impl Host {
         // object's): the graphics queue, which runs them, goes behind
         // those first, as the submission's lists do.
         if !copies.is_empty() {
-            self.behind_copies(crate::queues::GRAPHICS);
+            let _ = self.behind_copies(copies_signalled, crate::queues::GRAPHICS);
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         if !dirty.is_empty() {
@@ -10644,9 +10746,10 @@ impl Host {
     fn send_lists(
         &self,
         submitted: &mut [u64; 2],
-        queue: usize,
+        behind: &copy_order::Behind,
         lists: &[Option<ID3D12CommandList>],
     ) -> windows::core::Result<u64> {
+        let queue = behind.queue();
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
@@ -10678,10 +10781,11 @@ impl Host {
     fn send_groups(
         &self,
         submitted: &mut [u64; 2],
-        queue: usize,
+        behind: &copy_order::Behind,
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
     ) -> windows::core::Result<(Vec<u64>, u64)> {
+        let queue = behind.queue();
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
@@ -10692,7 +10796,7 @@ impl Host {
             crate::queues::marked(queue);
             start = end;
         }
-        let last = self.send_lists(submitted, queue, &lists[start..])?;
+        let last = self.send_lists(submitted, behind, &lists[start..])?;
         Ok((marks, last))
     }
 
@@ -10786,7 +10890,9 @@ impl Host {
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
         Self::send_tile_mappings(
             unmaps,
-            || self.behind_copies(crate::queues::GRAPHICS),
+            // Unmaps go out during an upload phase too, before its end:
+            // behind the copies sent so far, untyped.
+            || self.behind_sent_copies(crate::queues::GRAPHICS),
             || self.graphics_send(crate::queues::SEND_TILES, |_| false),
             || self.sends_made.store(true, Ordering::Relaxed),
             || crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS])),
@@ -11102,7 +11208,10 @@ impl Host {
             self.graphics_lists(&touch, 0);
         }
         let fence = crate::submitzones::host(|| {
-            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
+            // The present's copy reads the title's textures and writes the
+            // swap chain's: nothing the copy queue writes.
+            let behind = copy_order::Behind::reads_no_copies(crate::queues::GRAPHICS);
+            self.send_lists(&mut submitted, &behind, &[list.list.cast().ok()])
         });
         self.card_sent(crate::queues::GRAPHICS);
         let fence = match fence {
@@ -11254,7 +11363,8 @@ impl Host {
         crate::descriptor::make_waiting();
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
-        let this_submission = active.advance_started();
+        let mut uploads = copy_order::Uploads::start(active);
+        let this_submission = uploads.number();
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
         // value waits before it wait for. Otherwise it waits for compute
@@ -11515,14 +11625,14 @@ impl Host {
         let early = crate::perf_flags::early_uploads();
         if !crate::perf_flags::opt_copy_batch() {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
-            self.pieces_send(this_submission);
+            self.pieces_send(&mut uploads);
         }
         if !early {
             self.textures_up(this_submission);
         }
         open_objects_send(runs);
-        let readback_owned = self.copies_send(this_submission, queue);
-        self.signal_copies();
+        let readback_owned = self.copies_send(&mut uploads, queue);
+        let copies_signalled = self.signal_copies(uploads);
         if early {
             self.textures_up(this_submission);
         }
@@ -11533,7 +11643,7 @@ impl Host {
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
-        let card = self.card_before(runs, &back, flown);
+        let card = self.card_before(runs, &back, flown, &copies_signalled);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -11596,8 +11706,8 @@ impl Host {
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them
                 // copies.
-                self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                let behind = self.behind_copies(&copies_signalled, queue);
+                self.send_groups(&mut submitted, &behind, &lists, &ends)
             });
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
@@ -11673,16 +11783,18 @@ impl Host {
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
         // Behind every copy the copy queue was sent so far, as above.
-        self.behind_copies(crate::queues::GRAPHICS);
+        let behind = self.behind_copies(&copies_signalled, crate::queues::GRAPHICS);
         for (i, group) in groups.iter().enumerate() {
             let _zone = larp_tracy::zone!("synchronous submission: run and wait");
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
-                    self.card_sent(crate::queues::GRAPHICS);
-                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
-                });
+                let waited = self
+                    .send_lists(&mut submitted, &behind, group)
+                    .and_then(|value| {
+                        self.card_sent(crate::queues::GRAPHICS);
+                        self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
+                    });
                 match waited {
                     Ok(()) => {
                         working(false);
@@ -20092,7 +20204,7 @@ mod copy_order_gpu_tests {
     /// upload buffer into a zeroed card buffer, with the copy queue held, and
     /// signals the copy fence. The card buffer's first `LEN` bytes become
     /// `LEN / 2` of 0x11 then `LEN / 2` of 0xa5 once the copies run.
-    fn held_upload(host: &Host) -> ID3D12Resource {
+    fn held_upload(host: &Host) -> (ID3D12Resource, copy_order::Signalled) {
         let device = &host.device;
         let upload = buffer(
             device,
@@ -20134,9 +20246,9 @@ mod copy_order_gpu_tests {
                 len: LEN,
             },
         ];
-        host.copy_send_refs(u64::MAX / 2, &copies);
-        host.signal_copies();
-        card
+        let mut uploads = copy_order::Uploads::for_test(u64::MAX / 2);
+        host.copy_send_refs(&mut uploads, &copies);
+        (card, host.signal_copies(uploads))
     }
 
     /// A list sent behind the copies ([`Host::behind_copies`]) waits for
@@ -20161,7 +20273,7 @@ mod copy_order_gpu_tests {
         let _submitting = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
 
         let gate = CopyGate::new(host, std::time::Duration::from_secs(20));
-        let card = held_upload(host);
+        let (card, _signalled) = held_upload(host);
         let (back, done) = (
             buffer(
                 device,
@@ -20186,7 +20298,7 @@ mod copy_order_gpu_tests {
         );
 
         let gate = CopyGate::new(host, std::time::Duration::from_secs(20));
-        let card = held_upload(host);
+        let (card, signalled) = held_upload(host);
         let (back, done) = (
             buffer(
                 device,
@@ -20196,7 +20308,7 @@ mod copy_order_gpu_tests {
             ),
             fence(device),
         );
-        host.behind_copies(crate::queues::GRAPHICS);
+        let _behind = host.behind_copies(&signalled, crate::queues::GRAPHICS);
         read_on_graphics(host, &card, &back, &done);
         let window = (took * 20).max(std::time::Duration::from_millis(300));
         let early = reached(&done, 1, window);

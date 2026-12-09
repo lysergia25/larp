@@ -1791,7 +1791,8 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// to the copy queue (`Host::copy_send`), in the order queued, the staging
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
-pub(crate) fn send(host: &crate::host::Host, number: u64) {
+pub(crate) fn send(host: &crate::host::Host, uploads: &mut crate::host::copy_order::Uploads) {
+    let number = uploads.number();
     let (queued, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
@@ -1819,7 +1820,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
             len: q.len,
         })
         .collect();
-    host.copy_send_refs(number, &copies);
+    host.copy_send_refs(uploads, &copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued {
