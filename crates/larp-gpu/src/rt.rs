@@ -3176,8 +3176,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // The builds.
     let mut descs = Vec::new();
-    // Beside each of `descs`: its compacted size was written by the CPU, no query is attached.
-    let mut sized_here: Vec<bool> = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
     let mut scratch_at: Vec<Result<u64, u64>> = Vec::new();
@@ -3337,8 +3335,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // One kept whole ([`kept_whole`]), built in full or updated: its compacted size is
             // its full size (the prebuild's), written here and not asked of the card, so the
             // title sizes its compaction copy's destination to that and the copy is a clone.
-            let whole = slot.is_some() && keeps_whole(flags & ALLOW_UPDATE != 0);
-            if let (true, Some((p, s))) = (whole, &slot) {
+            if let (true, Some((p, s))) = (sized_here(flags), &slot) {
                 // SAFETY: the mapping of the call's post-build buffer, a qword a compactable
                 // build; no query writes this one, and the structure is not in the map (where
                 // a compaction copy reads it) before `put` below.
@@ -3346,7 +3343,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     std::ptr::write_volatile(p.data.cast::<u64>().add(*s as usize), info.ResultDataMaxSizeInBytes)
                 };
             }
-            sized_here.push(whole);
             if job.top {
                 tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
             }
@@ -3474,12 +3470,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for (((desc, _, slot), at), &here) in descs.iter_mut().zip(&scratch_at).zip(&sized_here) {
+        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
             desc.ScratchAccelerationStructureData = match *at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
-            let info = slot.filter(|_| !here).map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+            let info = slot.filter(|_| !sized_here(desc.Inputs.Flags.0 as u32)).map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
@@ -3513,6 +3509,12 @@ const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALL
 /// keep the memory compaction saves until the fault is shown there.
 fn kept_whole(updatable: bool, wine: bool, nvidia: bool) -> bool {
     updatable && wine && nvidia
+}
+
+/// Whether a build with these flags has its compacted size written by the CPU, so no
+/// post-build query is attached to it: one kept whole ([`kept_whole`]).
+fn sized_here(flags: u32) -> bool {
+    keeps_whole(flags & ALLOW_UPDATE != 0)
 }
 
 /// Why a compaction copy of a source is made as a clone, as the counter it is counted in
