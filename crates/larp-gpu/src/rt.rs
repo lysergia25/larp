@@ -896,8 +896,8 @@ struct PostBuild {
 }
 
 // SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping, read volatile: the
-// card writes the qwords it is asked for, the CPU a qword under the map's lock before its
-// structure is put ([`record_jobs`]).
+// CPU zeroes it before it is shared ([`post_build`]), the card writes the qwords it is asked
+// for, and the CPU a qword under the map's lock before its structure is put ([`record_jobs`]).
 unsafe impl Send for PostBuild {}
 // SAFETY: as above.
 unsafe impl Sync for PostBuild {}
@@ -2246,7 +2246,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
         let compact = (mode == COMPACT)
             .then(|| {
-                if let Some(why) = made_as_clone(from.compactable, keeps_whole(from.updatable)) {
+                let whole = keeps_whole(from.updatable);
+                if let Some(why) = made_as_clone(from.compactable, whole) {
                     C[why].fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
@@ -3477,10 +3478,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
-            let info = slot.filter(|_| !sized_here(desc.Inputs.Flags.0 as u32)).map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                DestBuffer: post_gpu + 8 * u64::from(s),
-                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
-            });
+            let info = slot
+                .filter(|_| !sized_here(desc.Inputs.Flags.0 as u32))
+                .map(
+                    |s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                        DestBuffer: post_gpu + 8 * u64::from(s),
+                        InfoType:
+                            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                    },
+                );
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
         l4.ResourceBarrier(&[uav_barrier()]);
@@ -5325,7 +5331,7 @@ mod kept_whole_tests {
     }
 
     #[test]
-    fn a_compaction_copy_of_a_source_without_allow_compaction_is_counted_as_that_kept_whole_or_not() {
+    fn a_compaction_copy_of_a_source_without_allow_compaction_is_counted_as_unflagged() {
         assert_eq!(made_as_clone(false, false), Some(C_COMPACT_UNFLAGGED));
         assert_eq!(made_as_clone(false, true), Some(C_COMPACT_UNFLAGGED));
     }
