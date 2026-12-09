@@ -851,11 +851,11 @@ struct Structure {
 }
 
 impl Structure {
-    /// The qword of `slot` as the card wrote it; 0 until then (volatile: written behind the
-    /// CPU's back).
+    /// The qword of `slot` as the card wrote it (the CPU, for one kept whole: [`kept_whole`]);
+    /// 0 until then (volatile: the card writes it behind the CPU's back).
     fn qword(slot: &(Arc<PostBuild>, u32)) -> u64 {
         // SAFETY: the mapping of a buffer of at least `slot + 1` qwords, alive while `post` is;
-        // the card writes it whole.
+        // the card, or the CPU before the structure is put, writes it whole.
         unsafe { std::ptr::read_volatile(slot.0.data.cast::<u64>().add(slot.1 as usize)) }
     }
 
@@ -871,7 +871,8 @@ impl Structure {
     /// takes it to, sizing the copy's destination from the build's. An update's size, written,
     /// that is larger than that range refuses the copy, counted ([`placed`]); one the card
     /// writes after the copy's recording is not seen here, and the card's copy takes that size:
-    /// whether updates change it at all is counted ([`Structure::resized`]).
+    /// whether updates change it at all is counted ([`Structure::resized`]). Not read for one
+    /// kept whole ([`kept_whole`]): its compaction copy is a clone.
     fn compacted_size(&self) -> Option<u64> {
         let n = [&self.updated, &self.compacted].into_iter().flatten().map(Self::qword).find(|&n| n != 0)?;
         (n <= self.size).then_some(n)
@@ -894,8 +895,9 @@ struct PostBuild {
     data: *mut u8,
 }
 
-// SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping, read, and written
-// only by the recording that owns a qword before its structure is published ([`record_jobs`]).
+// SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping, read volatile: the
+// card writes the qwords it is asked for, the CPU a qword under the map's lock before its
+// structure is put ([`record_jobs`]).
 unsafe impl Send for PostBuild {}
 // SAFETY: as above.
 unsafe impl Sync for PostBuild {}
@@ -3337,8 +3339,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // title sizes its compaction copy's destination to that and the copy is a clone.
             if let (true, Some((p, s))) = (sized_here(flags), &slot) {
                 // SAFETY: the mapping of the call's post-build buffer, a qword a compactable
-                // build; no query writes this one, and the structure is not in the map (where
-                // a compaction copy reads it) before `put` below.
+                // build; no query writes this one, and it is written under the map's lock
+                // before `put` below (a compaction copy reads it from the map).
                 unsafe {
                     std::ptr::write_volatile(p.data.cast::<u64>().add(*s as usize), info.ResultDataMaxSizeInBytes)
                 };
@@ -3506,7 +3508,9 @@ const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALL
 /// a clone, so no compacted structure is ever updated in place. D3D12 allows such updates, but
 /// on NVIDIA under vkd3d-proton they fault (Xid 13 / 109 with reads of never-bound addresses,
 /// #2426) once the title updates its compacted skinned structures every frame; other vendors
-/// keep the memory compaction saves until the fault is shown there.
+/// keep the memory compaction saves until the fault is shown there. To retire it: the #2426
+/// cut on NVIDIA under vkd3d-proton passes with this off, on a vkd3d-proton or driver release
+/// that names a fix.
 fn kept_whole(updatable: bool, wine: bool, nvidia: bool) -> bool {
     updatable && wine && nvidia
 }
