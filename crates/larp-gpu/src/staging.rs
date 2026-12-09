@@ -262,10 +262,14 @@ pub(crate) struct Made {
 
 #[cfg(test)]
 impl Made {
-    /// An arena over `memory` (at least an arena's bytes, which the caller
-    /// keeps while the arena is cut from), with `buffer` as its upload
-    /// buffer: for tests that make no D3D12 call on it.
-    pub(crate) fn over(buffer: ID3D12Resource, memory: &mut [u8]) -> Made {
+    /// An arena over `memory` (at least an arena's bytes), with `buffer` as
+    /// its upload buffer: for tests that make no D3D12 call on it.
+    ///
+    /// # Safety
+    ///
+    /// `memory` outlives the [`Staging`] the arena is added to: its pieces
+    /// are written through a pointer into it.
+    pub(crate) unsafe fn over(buffer: ID3D12Resource, memory: &mut [u8]) -> Made {
         assert!(memory.len() as u64 >= ARENA, "an arena's bytes");
         Made {
             buffer,

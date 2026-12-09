@@ -204,7 +204,8 @@ pub(crate) struct Queued {
 }
 
 impl Queued {
-    /// Where its announced bytes end, as a heap offset: its pad left out.
+    /// Where its announced bytes end, as a heap offset: its pad left out
+    /// (true of the copy queued last; see `pad`).
     fn announced_end(&self) -> u64 {
         self.at + self.len - u64::from(self.pad)
     }
@@ -652,8 +653,8 @@ impl Feed {
     /// next copy that ends short of it leaves it whole: the bytes past it
     /// would go up in neither. Only the last copy is looked at: an
     /// announcement into the pad of an earlier one, or into a filled gap,
-    /// still gives copies over one byte (with `LARP_CARD_TIMES`, counted as
-    /// copies that "begin before it" on the feed's line of where copies lie).
+    /// still gives copies over one byte (with `LARP_CARD_TIMES`, counted by
+    /// [`lie`] among the copies that begin before the furthest byte reached).
     fn cut_pad(&mut self, at: u64, reach: u64) {
         let Some(last) = self.queued.last_mut() else {
             return;
@@ -1064,8 +1065,9 @@ static OWN_TOLD: AtomicBool = AtomicBool::new(false);
 /// pad, a gap between two copies) from title memory, over what the card
 /// wrote there: sound only where the card writes nothing, outside its own
 /// ranges ([`cards_own`]). Says once per caller (`#[track_caller]` through
-/// `gpu_writes`) where such a declared write lies outside them, once the
-/// hooks have told them, against them as they are at the declaration; checked
+/// `gpu_writes`; the first 16 callers) where such a declared write lies
+/// outside them, once the hooks have told them, against the ranges as they
+/// are at the declaration; checked
 /// while the feed's lock is free (it never waits for it). A root view's
 /// declaration runs to the end of the buffer: a write of that whole range
 /// here.
@@ -2824,11 +2826,19 @@ mod tests {
             },
             rest: [called; 12],
         };
+        const _: () = assert!(
+            size_of::<Table>()
+                == size_of::<windows::Win32::Graphics::Direct3D12::ID3D12Resource_Vtbl>()
+        );
         let object: &'static mut *const Table = Box::leak(Box::new(&TABLE as *const Table));
-        // SAFETY: a COM object with `ID3D12Resource`'s fifteen methods,
-        // leaked so it outlives every reference: IUnknown's answer as COM
-        // asks (clone is AddRef, drop is Release, `==` is identity), any
-        // other aborts (a panic cannot unwind out of `extern "system"`).
+        // SAFETY: a COM object with `ID3D12Resource`'s fifteen slots (the
+        // size checked above), leaked so it outlives every reference. Its
+        // IUnknown methods answer as `windows` uses them (clone is AddRef,
+        // drop is Release, `==` is identity through QueryInterface); the
+        // counts are fake, so QueryInterface adds no reference. A call
+        // through any other slot does not match its signature: it is not
+        // defined, and in practice panics in an `extern "system"` fn, which
+        // aborts the test.
         unsafe { ID3D12Resource::from_raw(object as *mut *const Table as *mut c_void) }
     }
 
@@ -2854,7 +2864,8 @@ mod tests {
             follow: Follow::new(),
         };
         assert_eq!(Staging::piece(0x14), 0x20, "pieces on 16 bytes");
-        let made = crate::staging::Made::over(buffer.clone(), upload);
+        // SAFETY: the callers keep `upload` past the feed.
+        let made = unsafe { crate::staging::Made::over(buffer.clone(), upload) };
         feed.queue(
             start,
             start + heap,
@@ -2876,7 +2887,7 @@ mod tests {
     }
 
     /// The runs the copy queue sends the queued copies in, to `card`.
-    fn copy_queue_runs(feed: &Feed, card: &ID3D12Resource) -> usize {
+    fn queue_runs_of(feed: &Feed, card: &ID3D12Resource) -> usize {
         let copies: Vec<CopyRef<'_>> = feed
             .queued
             .iter()
@@ -2892,8 +2903,8 @@ mod tests {
         crate::host::copy_queue_runs(&copies)
     }
 
-    /// The test owns `QUEUED` (`push_queued` sets it; no other test reads
-    /// it): cleared again however it ends.
+    /// The pad tests set `QUEUED` (`push_queued`), which no test reads:
+    /// cleared again however a test ends.
     struct ClearQueued;
 
     impl Drop for ClearQueued {
@@ -2905,18 +2916,26 @@ mod tests {
     /// `feed_with_a_pad` then `[from, to)` queued in a heap of `heap` bytes:
     /// its copies and the copy queue's runs of them.
     fn after_a_pad(from: usize, to: usize, heap: usize) -> (Vec<(u64, u64, u64)>, usize) {
+        after_a_pad_then(&[(from, to)], heap)
+    }
+
+    /// `feed_with_a_pad` then each of `ranges` queued in turn, in a heap of
+    /// `heap` bytes: the copies and the copy queue's runs of them.
+    fn after_a_pad_then(ranges: &[(usize, usize)], heap: usize) -> (Vec<(u64, u64, u64)>, usize) {
         let title = vec![0u8; heap];
         let start = title.as_ptr() as usize;
         let (mut upload, buffer, card) = (vec![0u8; 16 << 20], inert_buffer(), inert_buffer());
         let mut feed = feed_with_a_pad(start, heap, &buffer, &mut upload);
-        feed.queue(start, start + heap, start + from, start + to, &mut None)
-            .ok()
-            .unwrap();
-        (spans(&feed), copy_queue_runs(&feed, &card))
+        for &(from, to) in ranges {
+            feed.queue(start, start + heap, start + from, start + to, &mut None)
+                .ok()
+                .unwrap();
+        }
+        (spans(&feed), queue_runs_of(&feed, &card))
     }
 
     #[test]
-    fn a_pad_the_next_announcement_begins_in_is_cut_back_to_one_run() {
+    fn a_pad_the_next_copy_reaches_past_is_cut_back_to_where_it_begins() {
         let _clear = ClearQueued;
         // The next 20 bytes, from where the first ends: inside its pad. The
         // first copy ends where the second begins: no byte has two copies,
@@ -2947,13 +2966,18 @@ mod tests {
             after_a_pad(0x30, 0x34, 0x100),
             (vec![(0x20, 0x34, 0), (0x30, 0x40, 0x20)], 2)
         );
+        // Only the copy queued last is cut: one behind it keeps its pad.
+        assert_eq!(
+            after_a_pad_then(&[(0x00, 0x10), (0x34, 0x48)], 0x100).0,
+            vec![(0x20, 0x40, 0), (0x00, 0x10, 0x20), (0x34, 0x54, 0x30)]
+        );
     }
 
     #[test]
-    fn a_pad_stays_where_cutting_it_buys_nothing_and_coalesces_where_it_can() {
+    fn a_pad_stays_where_the_next_copy_does_not_reach_past_it() {
         let _clear = ClearQueued;
-        // Control: the next begins where the pad ends: one copy of both, the
-        // title's bytes, the pad's included.
+        // Control: the next begins where the pad ends: one copy of both, of
+        // the title's bytes, the pad's included.
         let title: Vec<u8> = (0..0x100u32).map(|i| i as u8).collect();
         let start = title.as_ptr() as usize;
         let (mut upload, buffer, card) = (vec![0u8; 16 << 20], inert_buffer(), inert_buffer());
@@ -2964,10 +2988,9 @@ mod tests {
             .ok()
             .unwrap();
         assert_eq!(
-            (spans(&joined), copy_queue_runs(&joined, &card)),
+            (spans(&joined), queue_runs_of(&joined, &card)),
             (vec![(0x20, 0x50, 0)], 1)
         );
-        assert_eq!(&upload[..0x30], &title[0x20..0x50]);
         // That copy ends on announced bytes, no pad: two bytes before its
         // end cut nothing of it (nor lay their pad over it).
         joined
@@ -2975,6 +2998,8 @@ mod tests {
             .ok()
             .unwrap();
         assert_eq!(spans(&joined), vec![(0x20, 0x50, 0), (0x46, 0x48, 0x30)]);
+        // What went up for the joined copy (the second lies past it).
+        assert_eq!(&upload[..0x30], &title[0x20..0x50]);
 
         // Past the pad, or before the first: the pad stays.
         assert_eq!(
@@ -2984,6 +3009,19 @@ mod tests {
         assert_eq!(
             after_a_pad(0x00, 0x10, 0x100),
             (vec![(0x20, 0x40, 0), (0x00, 0x10, 0x20)], 1)
+        );
+        // Over the first's bytes, its own pad (dropped: over them too) short
+        // of the first's end: the first stays whole.
+        assert_eq!(
+            after_a_pad(0x30, 0x33, 0x100),
+            (vec![(0x20, 0x40, 0), (0x30, 0x33, 0x20)], 2)
+        );
+        // A pad is dropped only over the copy queued last: over one behind
+        // it, it is kept (two copies of those bytes, as the pad's own doc
+        // says of copies behind the last).
+        assert_eq!(
+            after_a_pad_then(&[(0x48, 0x50), (0x14, 0x20)], 0x100).0,
+            vec![(0x20, 0x40, 0), (0x48, 0x58, 0x20), (0x14, 0x24, 0x30)]
         );
         // Before the first, its own pad short of it: kept.
         assert_eq!(
@@ -3010,7 +3048,8 @@ mod tests {
         let _clear = ClearQueued;
         let title = vec![0u8; 0x100];
         let start = title.as_ptr() as usize;
-        let (mut upload, buffer) = (vec![0u8; 16 << 20], inert_buffer());
+        let (mut upload, mut more) = (vec![0u8; 16 << 20], vec![0u8; 16 << 20]);
+        let buffer = inert_buffer();
         let mut feed = feed_with_a_pad(start, title.len(), &buffer, &mut upload);
         let heap_end = start + title.len();
         // A buffer of its own is wanted (more than an arena piece): nothing
@@ -3024,15 +3063,15 @@ mod tests {
         assert_eq!(spans(&feed), vec![(0x20, 0x40, 0)]);
         // Retried as an arena piece (the arena made is a spare: the current one
         // has room): the pad is cut then.
-        let mut more = vec![0u8; 16 << 20];
-        let made = crate::staging::Made::over(buffer.clone(), &mut more);
+        // SAFETY: `more` outlives `feed`, which holds the arena.
+        let made = unsafe { crate::staging::Made::over(buffer.clone(), &mut more) };
         feed.queue(start, heap_end, start + 0x34, start + 0x48, &mut Some(made))
             .ok()
             .unwrap();
         assert_eq!(spans(&feed), vec![(0x20, 0x34, 0), (0x34, 0x54, 0x20)]);
-        // Two buffers compare by identity.
+        // Control for the helper: two inert buffers are two (`==` asks
+        // QueryInterface for IUnknown when the pointers differ).
         assert!(inert_buffer() != inert_buffer());
-        assert!(buffer == buffer.clone());
     }
 
     #[cfg(feature = "diagnostics")]

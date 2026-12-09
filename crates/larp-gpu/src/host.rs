@@ -653,8 +653,11 @@ fn copy_info(copies: &[CopyRef<'_>], i: usize) -> copy_stream::Info {
     )
 }
 
-/// The copy queue's runs of `copies` ([`Host::copy_send_refs`]): the copies
-/// as they are where they are in order and apart, else [`copy_runs`].
+/// The copy queue's runs of `copies` ([`Host::copy_send_refs`]): one run of
+/// the copies themselves when they are already in order and no two overlap
+/// (`copy_stream`'s check), else the runs [`copy_runs`] makes. The inline
+/// copies of UMA hosts (`Host::copy_send_inline_graphics`) are planned by
+/// [`copy_runs`] alone.
 fn copy_plan(copies: &[CopyRef<'_>]) -> copy_stream::Runs {
     copy_stream::prepare(copies.len(), |i| copy_info(copies, i), || copy_runs(copies))
 }
