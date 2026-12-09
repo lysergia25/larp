@@ -2247,8 +2247,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let compact = (mode == COMPACT)
             .then(|| {
                 let whole = keeps_whole(from.updatable);
-                if let Some(why) = made_as_clone(from.compactable, whole) {
-                    C[why].fetch_add(1, Ordering::Relaxed);
+                if let Some(why) = AsClone::of(from.compactable, whole) {
+                    why.count();
                     return None;
                 }
                 let n = from.compacted_size();
@@ -3514,29 +3514,50 @@ const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALL
 /// a clone, so no compacted structure is ever updated in place. D3D12 allows such updates, but
 /// on NVIDIA under vkd3d-proton they fault (Xid 13 / 109 with reads of never-bound addresses,
 /// #2426) once the title updates its compacted skinned structures every frame; other vendors
-/// keep the memory compaction saves until the fault is shown there. To retire it: the #2426
-/// cut on NVIDIA under vkd3d-proton passes with this off, on a vkd3d-proton or driver release
-/// that names a fix.
+/// keep the memory compaction saves until the fault is shown there. To retire it: on a
+/// vkd3d-proton or driver release that names a fix, make this false and run #2426's repro on
+/// NVIDIA under vkd3d-proton; with no Xid through the cut, remove it, [`keeps_whole`],
+/// [`sized_here`], [`AsClone::Whole`] and `C_COMPACT_WHOLE`.
 fn kept_whole(updatable: bool, wine: bool, nvidia: bool) -> bool {
     updatable && wine && nvidia
 }
 
-/// Whether a build with these flags has its compacted size written by the CPU, so no
-/// post-build query is attached to it: one kept whole ([`kept_whole`]).
+/// Whether a compactable build with these flags has its compacted size written by the CPU,
+/// so no post-build query is attached to it: one kept whole ([`kept_whole`]).
 fn sized_here(flags: u32) -> bool {
     keeps_whole(flags & ALLOW_UPDATE != 0)
 }
 
-/// Why a compaction copy of a source is made as a clone, as the counter it is counted in
-/// (`compactable`: built with `ALLOW_COMPACTION`; `whole`: kept whole, [`kept_whole`]); `None`:
-/// it compacts, to the size the card wrote.
-fn made_as_clone(compactable: bool, whole: bool) -> Option<usize> {
-    if !compactable {
-        Some(C_COMPACT_UNFLAGGED)
-    } else if whole {
-        Some(C_COMPACT_WHOLE)
-    } else {
-        None
+/// Why a compaction copy is made as a clone, each counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AsClone {
+    /// Its source was built without `ALLOW_COMPACTION`.
+    Unflagged,
+    /// Its source is kept whole ([`kept_whole`]).
+    Whole,
+}
+
+impl AsClone {
+    /// Why a compaction copy of a source is made as a clone (`compactable`: built with
+    /// `ALLOW_COMPACTION`; `whole`: kept whole, [`keeps_whole`]); `None`: it compacts, to the
+    /// size the card wrote.
+    fn of(compactable: bool, whole: bool) -> Option<Self> {
+        if !compactable {
+            Some(Self::Unflagged)
+        } else if whole {
+            Some(Self::Whole)
+        } else {
+            None
+        }
+    }
+
+    /// A copy made as a clone for this.
+    fn count(self) {
+        let at = match self {
+            Self::Unflagged => C_COMPACT_UNFLAGGED,
+            Self::Whole => C_COMPACT_WHOLE,
+        };
+        C[at].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -5322,18 +5343,18 @@ mod live_parts_tests {
 
 #[cfg(test)]
 mod kept_whole_tests {
-    use super::{C_COMPACT_UNFLAGGED, C_COMPACT_WHOLE, kept_whole, made_as_clone};
+    use super::{AsClone, kept_whole};
 
     #[test]
-    fn a_compaction_copy_of_a_source_kept_whole_is_a_clone_and_of_another_it_compacts() {
-        assert_eq!(made_as_clone(true, true), Some(C_COMPACT_WHOLE));
-        assert_eq!(made_as_clone(true, false), None);
+    fn a_compaction_copy_of_a_source_kept_whole_is_a_clone_and_of_one_not_it_compacts() {
+        assert_eq!(AsClone::of(true, true), Some(AsClone::Whole));
+        assert_eq!(AsClone::of(true, false), None);
     }
 
     #[test]
-    fn a_compaction_copy_of_a_source_without_allow_compaction_is_counted_as_unflagged() {
-        assert_eq!(made_as_clone(false, false), Some(C_COMPACT_UNFLAGGED));
-        assert_eq!(made_as_clone(false, true), Some(C_COMPACT_UNFLAGGED));
+    fn an_unflagged_source_is_counted_unflagged_kept_whole_or_not() {
+        assert_eq!(AsClone::of(false, false), Some(AsClone::Unflagged));
+        assert_eq!(AsClone::of(false, true), Some(AsClone::Unflagged));
     }
 
     #[test]
