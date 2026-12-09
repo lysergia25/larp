@@ -3525,8 +3525,7 @@ fn kept_whole(updatable: bool, wine: bool, nvidia: bool) -> bool {
 /// post-build query is attached to it: one with a compacted size's qword (`slot`) that is kept
 /// whole (`whole`, given whether it takes updates: [`keeps_whole`]).
 fn sized_here(slot: bool, flags: u32, whole: impl FnOnce(bool) -> bool) -> bool {
-    let whole = whole(flags & ALLOW_UPDATE != 0);
-    slot && whole
+    slot && whole(flags & ALLOW_UPDATE != 0)
 }
 
 /// Why a compaction copy is made as a clone, each counted.
@@ -3543,10 +3542,9 @@ impl AsClone {
     /// `ALLOW_COMPACTION`; `whole`: whether it is kept whole, [`keeps_whole`]); `None`: it
     /// compacts, to the size the card wrote.
     fn of(compactable: bool, whole: impl FnOnce() -> bool) -> Option<Self> {
-        let whole = whole();
         if !compactable {
             Some(Self::Unflagged)
-        } else if whole {
+        } else if whole() {
             Some(Self::Whole)
         } else {
             None
