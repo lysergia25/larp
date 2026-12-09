@@ -7916,6 +7916,46 @@ fn hand_back(back: &[Declared]) {
     }
 }
 
+/// Queues the bytes of every buffer object (`crate::bufobj`) one of `runs`
+/// used while a write lock on it was open, for the copies that follow; and,
+/// with diagnostics, checks the lists' uses against the locks and runs the
+/// check's sweep, once a frame.
+///
+/// An object a list used under an open write lock: the title wrote the bytes
+/// the list reads before it recorded the use, and the close that would send
+/// them up has not come or comes later. Its bytes as they are now go up ahead
+/// of this submission, as the console's GPU reads them when the list runs.
+/// Each object goes up once a submission however many of its lists used it:
+/// every upload lands ahead of all of them and reads the same title memory.
+fn open_objects_send(runs: &[&HostList]) {
+    let mut sent_objects = std::collections::HashSet::new();
+    for l in runs {
+        // Diagnostics: the list's uses of textures against the title's
+        // barriers, in the order of submission.
+        #[cfg(feature = "diagnostics")]
+        crate::barriers::submitted(l);
+        let used = l.take_open_uses();
+        for object in used.iter().filter(|o| o.in_class()) {
+            if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+                continue;
+            }
+            crate::bufobj::lock_event(object);
+            if matches!(
+                crate::shadow::object_written(object),
+                crate::bufobj::Closed::Sent
+            ) {
+                crate::bufobj::sent_at_submission(object.len as u64);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        if !used.is_empty() {
+            crate::bufobj::submitting(used);
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::bufobj::check::sweep();
+}
+
 /// Maximum total bytes of buffer copies inlined onto the `GRAPHICS` queue
 /// on UMA hosts to avoid cross-queue SDMA copies and fence waits.
 const INLINE_COPY_MAX_BYTES: u64 = 512 << 10;
@@ -8329,8 +8369,11 @@ impl Host {
     ///
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
-    /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
-    fn small_and_heap_send(&self, number: u64, queue: usize) {
+    /// `copy_send_refs` submission on the COPY queue with zero per-copy COM
+    /// clones and batched retirement. Returns any readback-object uploads
+    /// (`owned`) for the caller to submit on the GRAPHICS queue after
+    /// `texture_send` ([`Host::send_readback_owned`]).
+    fn small_and_heap_send(&self, number: u64, queue: usize) -> Vec<crate::shadow::OwnedSend> {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
@@ -8437,63 +8480,17 @@ impl Host {
                 retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
             }
         }
-        if owned.is_empty() {
-            return;
-        }
-        self.graphics_send(crate::queues::SEND_READBACK, |t| {
-            owned
-                .iter()
-                .any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize))
-        });
-        let Some((lease, list)) = self.small_list() else {
-            fail(format_args!("no host list to send readback objects' bytes up"));
-        };
-        crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
-        // SAFETY: the list's last submission finished; live buffers (held
-        // with the list until this one has).
-        let sent = unsafe {
-            (|| -> windows::core::Result<()> {
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
-                for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
-                }
-                crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
-                Ok(())
-            })()
-        };
-        if let Err(e) = sent {
-            fail(format_args!("readback objects' bytes could not be sent up ({e})"));
-        }
-        self.card_sent(crate::queues::GRAPHICS);
-        let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
-        let mut retired_up: Vec<ID3D12Resource> = Vec::new();
-        let mut retired_bytes: usize = 0;
-        for send in owned {
-            if send.own_buffer() {
-                retired_bytes = retired_bytes.saturating_add(send.len as usize);
-                retired_up.push(send.upload);
-            }
-            held.push(send.copy);
-        }
-        if !retired_up.is_empty() {
-            retire_release(retired_bytes, retired_up);
-        }
-        keep_small(number, (lease, list), held);
+        owned
     }
 
-    fn small_send(&self, number: u64) {
+    /// Sends non-readback taken-buffer/buffer-object uploads on the COPY queue
+    /// and returns any pending readback-object uploads for
+    /// [`Host::send_readback_owned`].
+    fn small_send(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
         let _zone = larp_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
         if owned.is_empty() {
-            return;
+            return Vec::new();
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if !up.is_empty() {
@@ -8520,10 +8517,55 @@ impl Host {
                 retire(send.copy);
             }
         }
+        owned
+    }
+
+    /// Textures of the title's events (`crate::texevents`) and the mip
+    /// handles' uploads: their copies ahead of submission `number`'s lists,
+    /// then the slots the events wrote ([`Host::texture_send`]).
+    fn textures_up(&self, number: u64) {
+        crate::submitzones::to(crate::submitzones::Place::TextureSend);
+        self.texture_send(number);
+    }
+
+    /// Submission `number`'s copies to the copy queue (to `queue`'s graphics
+    /// list instead where [`inline_small_copies`] allows): the pieces'
+    /// uploads when copy batching is on, the taken buffers' and buffer
+    /// objects' bytes, and the fed heap's. Returns the readback objects'
+    /// uploads, which go to the graphics queue ([`Host::send_readback_owned`]).
+    fn copies_send(&self, number: u64, queue: usize) -> Vec<crate::shadow::OwnedSend> {
+        crate::submitzones::to(crate::submitzones::Place::SmallSend);
+        if crate::perf_flags::opt_copy_batch() {
+            return self.small_and_heap_send(number, queue);
+        }
+        let readback_owned = if crate::shadow::owned_sends_waiting() {
+            self.small_send(number)
+        } else {
+            Vec::new()
+        };
+        // The fed heap's copies (`crate::heapfeed`), whichever threads
+        // queued them: to the copy queue, and this submission's lists behind
+        // them where they are sent ([`Host::behind_copies`]).
+        if crate::heapfeed::queued() {
+            crate::heapfeed::send(self, number);
+        }
+        readback_owned
+    }
+
+    /// Submits pending readback-object uploads on the GRAPHICS queue behind
+    /// prior compute flights and after `texture_send`, preserving graphics
+    /// queue ordering relative to mip/texture uploads.
+    fn send_readback_owned(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>) {
         if owned.is_empty() {
             return;
         }
-        self.graphics_send(crate::queues::SEND_READBACK, |t| owned.iter().any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize)));
+        let _zone = larp_tracy::zone!("send_readback_owned");
+        crate::submitzones::to(crate::submitzones::Place::SmallSend);
+        self.graphics_send(crate::queues::SEND_READBACK, |t| {
+            owned
+                .iter()
+                .any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize))
+        });
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list to send readback objects' bytes up"));
         };
@@ -8533,7 +8575,10 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 // What shaders of submissions before wrote, first.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
@@ -8551,14 +8596,20 @@ impl Host {
             fail(format_args!("readback objects' bytes could not be sent up ({e})"));
         }
         self.card_sent(crate::queues::GRAPHICS);
-        let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
+        let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(owned.len());
+        let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+        let mut retired_bytes: usize = 0;
         for send in owned {
-            // Until this submission has finished (it is counted started);
-            // an arena's piece is kept by its arena until then.
             if send.own_buffer() {
-                retire(send.upload);
+                retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                retired_up.push(send.upload);
             }
             held.push(send.copy);
+        }
+        // Uploads of their own are kept until this submission has finished
+        // (it is counted started); an arena's piece stays with its arena.
+        if !retired_up.is_empty() {
+            retire_release(retired_bytes, retired_up);
         }
         keep_small(number, (lease, list), held);
     }
@@ -11528,69 +11579,32 @@ impl Host {
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
-        // The pieces' uploads (`crate::pieces`): ahead of everything of
-        // this submission (merged into `small_and_heap_send` when copy batching is ON).
+        // The uploads ahead of the lists. With `LARP_EARLY_UPLOADS` (on by
+        // default) the copy queue gets its copies and its fence's signal
+        // before the texture uploads are recorded, so that it can run beside
+        // that work; the lists still go behind the signal
+        // ([`Host::behind_copies`]). Readback objects' bytes go to the
+        // graphics queue after the texture uploads either way.
+        let early = crate::perf_flags::early_uploads();
+        // Without copy batching the pieces' own uploads go first in either
+        // order: they use the pieces' table, tile mappings and upload
+        // buffers, the open objects the host copies' table (`buffers()`) and
+        // the owned sends' upload memory, and both reach the copy queue in
+        // call order, the pieces' copies first.
         if !crate::perf_flags::opt_copy_batch() {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
         }
-        // Textures of the title's events (`crate::texevents`): their copies
-        // ahead of this submission's lists, then the slots the events wrote.
-        crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission);
-        // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
-        // one while a write lock on it was open, against the lock now; and
-        // the check's sweep, once a frame.
-        // An object a list used under an open write lock: the title wrote
-        // the bytes the list reads before it recorded the use, and the
-        // close that would send them up has not come or comes later. Its
-        // bytes as they are now go up ahead of this submission, as the
-        // console's GPU reads them when the list runs.
-        // Each object goes up once a submission however many of its lists used it: every
-        // upload lands ahead of all of them and reads the same title memory.
-        let mut sent_objects = std::collections::HashSet::new();
-        for l in runs.iter() {
-            // Diagnostics: the list's uses of textures against the title's
-            // barriers, in the order of submission.
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::submitted(l);
-            let used = l.take_open_uses();
-            for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
-                    continue;
-                }
-                crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
-                    crate::bufobj::sent_at_submission(object.len as u64);
-                }
-            }
-            #[cfg(feature = "diagnostics")]
-            if !used.is_empty() {
-                crate::bufobj::submitting(used);
-            }
+        if !early {
+            self.textures_up(this_submission);
         }
-        #[cfg(feature = "diagnostics")]
-        crate::bufobj::check::sweep();
-        // Taken buffers' and buffer objects' bytes
-        // (`crate::shadow::owned_sends`): up ahead of everything.
-        crate::submitzones::to(crate::submitzones::Place::SmallSend);
-        if crate::perf_flags::opt_copy_batch() {
-            self.small_and_heap_send(this_submission, queue);
-        } else {
-            if crate::shadow::owned_sends_waiting() {
-                self.small_send(this_submission);
-            }
-            // The fed heap's copies (`crate::heapfeed`), whichever threads
-            // queued them: to the copy queue, and this submission's lists behind
-            // them where they are sent ([`Host::behind_copies`]).
-            if crate::heapfeed::queued() {
-                crate::heapfeed::send(self, this_submission);
-            }
-        }
-        // Signal the copy fence immediately after all copy uploads for this
-        // submission are sent so the copy queue completes and signals
-        // concurrently with sparse/card_before/Touch::of prep work.
+        open_objects_send(runs);
+        let readback_owned = self.copies_send(this_submission, queue);
         self.signal_copies();
+        if early {
+            self.textures_up(this_submission);
+        }
+        self.send_readback_owned(this_submission, readback_owned);
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -19992,5 +20006,297 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+#[cfg(test)]
+mod copy_order_gpu_tests {
+    use super::*;
+
+    const LEN: u64 = 64 << 10;
+
+    /// Keeps a reference to `object` for the life of the process: what the
+    /// GPU may still use when a test ends, failed or not, is never released,
+    /// so no queued list outlives what it reads or writes.
+    fn keep<T: Interface + Clone>(object: &T) {
+        std::mem::forget(object.clone());
+    }
+
+    /// A committed buffer of `len` bytes on a heap of type `kind`, kept
+    /// ([`keep`]). Its bytes start zeroed: no `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`.
+    fn buffer(
+        device: &ID3D12Device,
+        kind: D3D12_HEAP_TYPE,
+        state: D3D12_RESOURCE_STATES,
+        len: u64,
+    ) -> ID3D12Resource {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: kind,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: len,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a committed buffer.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                state,
+                None,
+                &mut buffer,
+            )
+        }
+        .expect("a committed buffer");
+        let buffer = buffer.expect("a committed buffer");
+        keep(&buffer);
+        buffer
+    }
+
+    fn fence(device: &ID3D12Device) -> ID3D12Fence {
+        // SAFETY: plain creation of a fence.
+        let fence: ID3D12Fence =
+            unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        keep(&fence);
+        fence
+    }
+
+    /// Sends a graphics list of its own that copies `from` into `to`, then
+    /// signals `done` to 1, on the host's graphics queue.
+    fn read_on_graphics(
+        host: &Host,
+        from: &ID3D12Resource,
+        to: &ID3D12Resource,
+        done: &ID3D12Fence,
+    ) {
+        // SAFETY: an allocator and list made here and kept ([`keep`]), so
+        // they outlive the GPU's use; `from` and `to` are kept buffers of
+        // `LEN` bytes or more.
+        unsafe {
+            let allocator: ID3D12CommandAllocator = host
+                .device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("an allocator");
+            let list: ID3D12GraphicsCommandList = host
+                .device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                .expect("a list");
+            keep(&allocator);
+            keep(&list);
+            list.CopyBufferRegion(to, 0, from, 0, LEN);
+            list.Close().expect("a closed list");
+            let graphics = &host.queues[crate::queues::GRAPHICS];
+            graphics.ExecuteCommandLists(&[Some(list.cast().expect("a list"))]);
+            graphics.Signal(done, 1).expect("a signal");
+        }
+    }
+
+    /// Holds the copy queue behind a fence of its own; dropping the gate,
+    /// or a watchdog after `timeout`, signals that fence from the CPU.
+    struct CopyGate(ID3D12Fence, std::sync::mpsc::Sender<()>);
+
+    impl CopyGate {
+        fn new(host: &Host, timeout: std::time::Duration) -> Self {
+            let gate = fence(&host.device);
+            let (cancel, stopped) = std::sync::mpsc::channel();
+            let watchdog = gate.clone();
+            // The watchdog first, so the wait below is never left without one.
+            std::thread::spawn(move || {
+                if stopped.recv_timeout(timeout).is_err() {
+                    // SAFETY: a fence of ours, signalled from the CPU.
+                    let _ = unsafe { watchdog.Signal(1) };
+                }
+            });
+            // SAFETY: the host's copy queue and a fence of the same device;
+            // the fence is signalled when the gate drops or by the watchdog.
+            unsafe { host.copy_queue.Wait(&gate, 1) }.expect("a wait on the copy queue");
+            Self(gate, cancel)
+        }
+    }
+
+    impl Drop for CopyGate {
+        fn drop(&mut self) {
+            // SAFETY: a fence of ours, signalled from the CPU.
+            let _ = unsafe { self.0.Signal(1) };
+            let _ = self.1.send(());
+        }
+    }
+
+    /// Polls `fence` until it reaches `value` or `within` passes: whether it did.
+    fn reached(fence: &ID3D12Fence, value: u64, within: std::time::Duration) -> bool {
+        let until = std::time::Instant::now() + within;
+        // SAFETY: a plain query.
+        while unsafe { fence.GetCompletedValue() } < value {
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// The first `LEN` bytes of the read-back buffer `back`, whose writer has
+    /// finished.
+    fn read(back: &ID3D12Resource) -> Vec<u8> {
+        // SAFETY: a read-back buffer of `LEN` bytes or more; the list that
+        // wrote it has finished (the caller waited for its fence).
+        unsafe {
+            let mut data = std::ptr::null_mut();
+            back.Map(
+                0,
+                Some(&D3D12_RANGE {
+                    Begin: 0,
+                    End: LEN as usize,
+                }),
+                Some(&mut data),
+            )
+            .expect("a mapped read-back");
+            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), LEN as usize).to_vec();
+            back.Unmap(0, Some(&D3D12_RANGE::default()));
+            bytes
+        }
+    }
+
+    /// Sends two copies that overlap by half (two runs: the copy queue's
+    /// list with a barrier between them when copy batching is on) from an
+    /// upload buffer into a zeroed card buffer, with the copy queue held, and
+    /// signals the copy fence. The card buffer's first `LEN` bytes become
+    /// `LEN / 2` of 0x11 then `LEN / 2` of 0xa5 once the copies run.
+    fn held_upload(host: &Host) -> ID3D12Resource {
+        let device = &host.device;
+        let upload = buffer(
+            device,
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            2 * LEN,
+        );
+        let card = buffer(
+            device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_STATE_COMMON,
+            LEN + LEN / 2,
+        );
+        // SAFETY: the upload buffer's mapping holds `2 * LEN` bytes.
+        unsafe {
+            let mut data = std::ptr::null_mut();
+            upload
+                .Map(0, None, Some(&mut data))
+                .expect("a mapped upload buffer");
+            std::ptr::write_bytes(data.cast::<u8>(), 0x11, LEN as usize);
+            std::ptr::write_bytes(data.cast::<u8>().add(LEN as usize), 0xa5, LEN as usize);
+            upload.Unmap(0, None);
+        }
+        let copies = [
+            CopyRef {
+                class: CopyClass::Object,
+                to: &card,
+                from: &upload,
+                offset: 0,
+                at: 0,
+                len: LEN,
+            },
+            CopyRef {
+                class: CopyClass::Object,
+                to: &card,
+                from: &upload,
+                offset: LEN,
+                at: LEN / 2,
+                len: LEN,
+            },
+        ];
+        host.copy_send_refs(u64::MAX / 2, &copies);
+        host.signal_copies();
+        card
+    }
+
+    /// A list sent behind the copies ([`Host::behind_copies`]) waits for
+    /// them while the copy queue is held, and then reads what they wrote:
+    /// the order every reader of the copy queue's writes relies on. Where
+    /// `Host::submit` puts the copies and their signal is not tested here.
+    /// A control first sends the same reading list without
+    /// `behind_copies`: it must finish while the copy queue is held and read
+    /// zeros, which shows the setup sees a reader that does not wait, and
+    /// times how long the held reader is given (20 times the control's
+    /// time, from 300 ms to 10 s).
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn a_list_behind_the_copies_waits_for_a_held_copy_queue() {
+        let host = host().expect("a D3D12 host");
+        let device = &host.device;
+        let wanted: Vec<u8> = [0x11u8, 0xa5]
+            .iter()
+            .flat_map(|&b| std::iter::repeat_n(b, LEN as usize / 2))
+            .collect();
+        // The submission lock, as every copy send has it.
+        let _submitting = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+
+        let gate = CopyGate::new(host, std::time::Duration::from_secs(20));
+        let card = held_upload(host);
+        let (back, done) = (
+            buffer(
+                device,
+                D3D12_HEAP_TYPE_READBACK,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                LEN,
+            ),
+            fence(device),
+        );
+        let sent = std::time::Instant::now();
+        read_on_graphics(host, &card, &back, &done);
+        let ran = reached(&done, 1, std::time::Duration::from_secs(10));
+        let took = sent.elapsed();
+        drop(gate);
+        assert!(
+            ran,
+            "control: a reader not behind the copies did not finish while the copy queue was held"
+        );
+        assert!(
+            read(&back).iter().all(|&b| b == 0),
+            "control: a reader not behind the copies read the copies' bytes"
+        );
+
+        let window = (took * 20).clamp(
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_secs(10),
+        );
+        let gate = CopyGate::new(host, window + std::time::Duration::from_secs(10));
+        let card = held_upload(host);
+        let (back, done) = (
+            buffer(
+                device,
+                D3D12_HEAP_TYPE_READBACK,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                LEN,
+            ),
+            fence(device),
+        );
+        host.behind_copies(crate::queues::GRAPHICS);
+        read_on_graphics(host, &card, &back, &done);
+        let early = reached(&done, 1, window);
+        drop(gate);
+        assert!(
+            reached(&done, 1, std::time::Duration::from_secs(10)),
+            "the reader behind the copies never finished"
+        );
+        let bytes = read(&back);
+        assert!(
+            !early,
+            "the reader behind the copies finished within {window:?} while the copy queue was held (read {:#04x})",
+            bytes[0]
+        );
+        let wrong = bytes.iter().zip(&wanted).filter(|(a, b)| a != b).count();
+        assert_eq!(wrong, 0, "{wrong} of {LEN} bytes are not the copies'");
     }
 }
