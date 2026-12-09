@@ -632,7 +632,7 @@ mod copy_stream;
 /// own: no two alias). A copy all of whose bytes later copies write is left
 /// out (those hold later bytes); a copy that writes a byte an earlier copy
 /// of the run writes begins the next run, which the queue runs after it.
-fn copy_runs(copies: &[CopyRef<'_>]) -> Vec<Vec<usize>> {
+pub(crate) fn copy_runs(copies: &[CopyRef<'_>]) -> Vec<Vec<usize>> {
     copy_runs_core(copies.len(), |i| {
         let c = &copies[i];
         (c.to.as_raw() as usize, c.at, c.len)

@@ -195,6 +195,10 @@ pub(crate) struct Queued {
     /// Number of [`Staging`] arena cuts coalesced into this copy, so
     /// [`Staging::taken`] decrements `waiting` once per cut.
     pieces: u32,
+    /// Bytes at the end of `len` that no announcement carried: the last
+    /// cut's pad ([`pad_fillable`]), cut back where the next announcement
+    /// begins inside it ([`Feed::cut_pad`]).
+    pad: u32,
 }
 
 /// The card buffer and what it is of.
@@ -468,7 +472,16 @@ impl Feed {
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
-    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+    /// `pad`: the bytes at the end of `len` no announcement carried.
+    fn push_queued(
+        &mut self,
+        buffer: ID3D12Resource,
+        offset: u64,
+        arena: Option<usize>,
+        at: u64,
+        len: u64,
+        pad: u32,
+    ) {
         if let Some(prev) = self.queued.last_mut()
             && prev.buffer == buffer
             && let Some(merged_len) =
@@ -476,10 +489,19 @@ impl Feed {
         {
             prev.len = merged_len;
             prev.pieces += 1;
+            prev.pad = pad;
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        self.queued.push(Queued {
+            buffer,
+            offset,
+            arena,
+            at,
+            len,
+            pieces: 1,
+            pad,
+        });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -495,6 +517,7 @@ impl Feed {
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, end: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let len = (to - from) as u64;
+        self.cut_pad((from - start) as u64, (to - start) as u64);
         // The gap before this copy is cut first, so that its upload and its
         // destination both continue the copy queued before it: kept only if
         // the announced piece's cut then joins it ([`gap_joins`]) and it
@@ -568,7 +591,14 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of the cut's bytes,
             // `queued` at most (`pad` is the cut's pad), apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, queued as usize) };
-            self.push_queued(buffer, offset, arena, (from - start) as u64, queued);
+            self.push_queued(
+                buffer,
+                offset,
+                arena,
+                (from - start) as u64,
+                queued,
+                pad.unwrap_or(0) as u32,
+            );
             return;
         }
         take(from, data, len);
@@ -577,7 +607,34 @@ impl Feed {
             // what lies of it past `len`.
             take(to, unsafe { data.add(len) }, pad);
         }
-        self.push_queued(buffer, offset, arena, (from - start) as u64, queued);
+        self.push_queued(
+            buffer,
+            offset,
+            arena,
+            (from - start) as u64,
+            queued,
+            pad.unwrap_or(0) as u32,
+        );
+    }
+
+    /// The next copy is of heap offsets `[at, end)`: where it meets the pad
+    /// of the copy queued last, that copy is cut back to end where the next
+    /// begins (or where its announced bytes end). Else both would write the
+    /// pad's bytes, and the copy queue runs copies that write one byte in
+    /// runs of their own, a barrier between each (`crate::host`'s
+    /// `copy_runs`).
+    fn cut_pad(&mut self, at: u64, end: u64) {
+        let Some(last) = self.queued.last_mut() else {
+            return;
+        };
+        let last_end = last.at + last.len;
+        let pad_at = last_end - u64::from(last.pad);
+        if at >= last_end || end <= pad_at {
+            return;
+        }
+        let kept = at.max(pad_at);
+        last.pad -= (last_end - kept) as u32;
+        last.len = kept - last.at;
     }
 
     /// The queued copies, cut to what the card does not write now
@@ -607,6 +664,8 @@ impl Feed {
                     at: a as u64,
                     len: (b - a) as u64,
                     pieces: std::mem::take(&mut pieces),
+                    // Drained: no announcement follows it into this batch.
+                    pad: 0,
                 });
             }
             // Wholly in the card's own ranges: nothing of its is sent, its
@@ -2629,5 +2688,190 @@ mod tests {
         // Clear of it: one part, the whole copy.
         let parts: Vec<_> = copy_parts(0x100, 0x40, start, &own).into_iter().collect();
         assert_eq!(parts, vec![(0x100, 0x140)]);
+    }
+
+    /// A buffer that is only ever cloned, dropped and compared by pointer:
+    /// queued copies hold it, and no D3D12 call is made on it.
+    fn inert_buffer() -> ID3D12Resource {
+        use std::ffi::c_void;
+        use windows::core::{GUID, HRESULT, IUnknown_Vtbl, Interface};
+        unsafe extern "system" fn query(
+            _: *mut c_void,
+            _: *const GUID,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            // SAFETY: COM's contract: `out` is the caller's pointer slot.
+            unsafe { *out = std::ptr::null_mut() };
+            HRESULT(0x8000_4002_u32 as i32)
+        }
+        unsafe extern "system" fn count(_: *mut c_void) -> u32 {
+            1
+        }
+        static TABLE: IUnknown_Vtbl = IUnknown_Vtbl {
+            QueryInterface: query,
+            AddRef: count,
+            Release: count,
+        };
+        let object: &'static mut *const IUnknown_Vtbl =
+            Box::leak(Box::new(&TABLE as *const IUnknown_Vtbl));
+        // SAFETY: a COM object whose table holds IUnknown's three methods,
+        // leaked so it outlives every reference; the test calls none past
+        // them (clone is AddRef, drop is Release, `==` of one pointer is
+        // pointer equality).
+        unsafe { ID3D12Resource::from_raw(object as *mut *const IUnknown_Vtbl as *mut c_void) }
+    }
+
+    #[test]
+    fn a_pad_the_next_announcement_starts_in_is_cut_back_so_the_copies_are_one_run() {
+        // Title memory of a fed heap, and an upload arena over plain memory.
+        let title: Vec<u8> = (0..0x100u32).map(|i| i as u8).collect();
+        let (start, end) = (
+            title.as_ptr() as usize,
+            title.as_ptr() as usize + title.len(),
+        );
+        let mut upload = vec![0u8; 16 << 20];
+        let source = inert_buffer();
+        let card = inert_buffer();
+        let feed = |made| {
+            let mut feed = Feed {
+                heap: None,
+                queued: Vec::new(),
+                staging: Staging::new("test upload", |_, _| {}),
+                cards_own: Vec::new(),
+                #[cfg(feature = "diagnostics")]
+                regions: Vec::new(),
+                #[cfg(feature = "diagnostics")]
+                model: None,
+                #[cfg(feature = "diagnostics")]
+                follow: Follow::new(),
+            };
+            let mut made = Some(made);
+            // 20 bytes at 0x20: its cut holds 32, the 12 past it its pad.
+            feed.queue(start, end, start + 0x20, start + 0x34, &mut made)
+                .ok()
+                .unwrap();
+            feed
+        };
+        let runs = |feed: &Feed| {
+            let copies: Vec<CopyRef<'_>> = feed
+                .queued
+                .iter()
+                .map(|q| CopyRef {
+                    class: CopyClass::Heap,
+                    to: &card,
+                    from: &q.buffer,
+                    offset: q.offset,
+                    at: q.at,
+                    len: q.len,
+                })
+                .collect();
+            crate::host::copy_runs(&copies).len()
+        };
+        let spans = |feed: &Feed| {
+            feed.queued
+                .iter()
+                .map(|q| (q.at, q.at + q.len, q.offset))
+                .collect::<Vec<_>>()
+        };
+
+        // The next 20 bytes, from where the first's end: inside its pad.
+        let mut adjacent = feed(crate::staging::Made::over(
+            source.clone(),
+            upload.as_mut_ptr(),
+            upload.len(),
+        ));
+        adjacent
+            .queue(start, end, start + 0x34, start + 0x48, &mut None)
+            .ok()
+            .unwrap();
+        // The first copy ends where the second begins: no byte has two
+        // copies, and the copy queue runs them as one run (no barrier).
+        assert_eq!(
+            runs(&adjacent),
+            1,
+            "copy-queue runs of {:x?}",
+            spans(&adjacent)
+        );
+        assert_eq!(spans(&adjacent), vec![(0x20, 0x34, 0), (0x34, 0x54, 0x20)]);
+
+        // Control: the next begins where the pad ends: one copy of both.
+        let mut joined = feed(crate::staging::Made::over(
+            source.clone(),
+            upload.as_mut_ptr(),
+            upload.len(),
+        ));
+        joined
+            .queue(start, end, start + 0x40, start + 0x50, &mut None)
+            .ok()
+            .unwrap();
+        assert_eq!(spans(&joined), vec![(0x20, 0x50, 0)]);
+        assert_eq!(runs(&joined), 1);
+        // What went up is the title's bytes, the pad's included.
+        assert_eq!(&upload[..0x30], &title[0x20..0x50]);
+        // The joined copy ends on announced bytes, no pad: two bytes before
+        // its end cut nothing of it.
+        joined
+            .queue(start, end, start + 0x46, start + 0x48, &mut None)
+            .ok()
+            .unwrap();
+        assert_eq!(spans(&joined), vec![(0x20, 0x50, 0), (0x46, 0x56, 0x30)]);
+
+        // Two bytes inside the pad: the first copy ends where they begin,
+        // their own cut's pad goes on past where its pad ended.
+        let mut short = feed(crate::staging::Made::over(
+            source.clone(),
+            upload.as_mut_ptr(),
+            upload.len(),
+        ));
+        short
+            .queue(start, end, start + 0x36, start + 0x38, &mut None)
+            .ok()
+            .unwrap();
+        assert_eq!(spans(&short), vec![(0x20, 0x36, 0), (0x36, 0x46, 0x20)]);
+        assert_eq!(runs(&short), 1);
+        // Over the first's announced bytes: its pad goes, its bytes stay
+        // (the title announced them twice: two copies, as without pads).
+        let mut over = feed(crate::staging::Made::over(
+            source.clone(),
+            upload.as_mut_ptr(),
+            upload.len(),
+        ));
+        over.queue(start, end, start + 0x30, start + 0x40, &mut None)
+            .ok()
+            .unwrap();
+        assert_eq!(spans(&over), vec![(0x20, 0x34, 0), (0x30, 0x40, 0x20)]);
+        // Ending where the pad begins: the pad stays (its own pad lies over
+        // the first's, as its bytes do: announced twice).
+        let mut ending = feed(crate::staging::Made::over(
+            source.clone(),
+            upload.as_mut_ptr(),
+            upload.len(),
+        ));
+        ending
+            .queue(start, end, start + 0x30, start + 0x34, &mut None)
+            .ok()
+            .unwrap();
+        assert_eq!(spans(&ending), vec![(0x20, 0x40, 0), (0x30, 0x40, 0x20)]);
+        // Past the pad, or before it: the pad stays.
+        let mut past = feed(crate::staging::Made::over(
+            source.clone(),
+            upload.as_mut_ptr(),
+            upload.len(),
+        ));
+        past.queue(start, end, start + 0x48, start + 0x50, &mut None)
+            .ok()
+            .unwrap();
+        assert_eq!(spans(&past), vec![(0x20, 0x40, 0), (0x48, 0x58, 0x20)]);
+        let mut before = feed(crate::staging::Made::over(
+            source.clone(),
+            upload.as_mut_ptr(),
+            upload.len(),
+        ));
+        before
+            .queue(start, end, start, start + 0x10, &mut None)
+            .ok()
+            .unwrap();
+        assert_eq!(spans(&before), vec![(0x20, 0x40, 0), (0x00, 0x10, 0x20)]);
+        QUEUED.store(false, Ordering::Release);
     }
 }
