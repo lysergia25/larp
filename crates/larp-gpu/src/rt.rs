@@ -3519,10 +3519,10 @@ fn kept_whole(updatable: bool, wine: bool, nvidia: bool) -> bool {
 /// (`compactable`: built with `ALLOW_COMPACTION`; `whole`: kept whole, [`kept_whole`]); `None`:
 /// it compacts, to the size the card wrote.
 fn made_as_clone(compactable: bool, whole: bool) -> Option<usize> {
-    if whole {
-        Some(C_COMPACT_WHOLE)
-    } else if !compactable {
+    if !compactable {
         Some(C_COMPACT_UNFLAGGED)
+    } else if whole {
+        Some(C_COMPACT_WHOLE)
     } else {
         None
     }
