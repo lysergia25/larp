@@ -3620,11 +3620,8 @@ impl AsClone {
 
 /// [`kept_whole`] on this host; said once.
 fn keeps_whole(updatable: bool) -> bool {
-    static HOST: OnceLock<(bool, bool)> = OnceLock::new();
     static SAID: AtomicBool = AtomicBool::new(false);
-    let &(wine, nvidia) = HOST.get_or_init(|| {
-        (crate::host::on_wine(), host().is_some_and(|h| h.is_discrete_nvidia()))
-    });
+    let HostFacts { wine, nvidia } = host_facts();
     let whole = kept_whole(updatable, wine, nvidia);
     if whole && !SAID.swap(true, Ordering::Relaxed) {
         tracing::info!("host ray tracing: NVIDIA under Wine, structures that take updates are not compacted (#2426)");
