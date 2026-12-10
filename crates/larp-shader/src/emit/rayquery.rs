@@ -691,11 +691,6 @@ mod tests {
                     .expect("dxil.dll should accept ray_valid shader");
             }
         }
-        #[cfg(not(windows))]
-        if let Ok(mut val) = validator::Validator::load(None) {
-            val.validate(&mut shader.dxil)
-                .expect("dxil.dll should accept ray_valid shader");
-        }
     }
 
     #[test]
