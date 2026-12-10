@@ -3462,9 +3462,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe { l4.ResourceBarrier(&before) };
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
-    if !writes.is_empty() {
+    let copied = !writes.is_empty();
+    if copied {
         write_copies(&ready.copies, l, &jobs, &writes);
         passes = true;
+    }
+    // A workaround for the driver, not a D3D12 hazard ([`barrier_after_copies`]).
+    if barrier_here(copied) {
+        // SAFETY: an open list.
+        unsafe { l4.ResourceBarrier(&[uav_barrier()]) };
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
@@ -3506,6 +3512,57 @@ const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG
 
 /// D3D12's (and the title's build descriptions') `ALLOW_UPDATE` build flag.
 const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+
+/// Whether a build call puts a UAV barrier between its copies of the positions
+/// ([`write_copies`]) and its first build: on an NVIDIA card under Wine, when the call recorded
+/// copies.
+///
+/// D3D12 needs none there: the copies and the builds share no memory but their inputs
+/// (vertices, indices, transforms), which both only read; the copies write only the pool, which
+/// no build reads, and the builds write only their structures, scratch and compacted sizes.
+///
+/// The barrier is for the driver: on NVIDIA under vkd3d-proton, builds recorded right after the
+/// copies' dispatches with no barrier between them can hang the card (Xid 109 CTX SWITCH
+/// TIMEOUT), and making the copies finish first avoids that hang. Native Windows records none,
+/// and other vendors none until such a hang is shown there.
+///
+/// To retire it: on a vkd3d-proton or driver release that names a fix, make this false and run
+/// a spot that hung every time without it (a scene with a burst of structure builds, such as
+/// an explosion) several times on NVIDIA under vkd3d-proton; with no Xid through them, remove
+/// this, [`barrier_here`], their tests and the call in `record_jobs`, and [`host_facts`] and
+/// [`HostFacts`] when nothing else asks them.
+fn barrier_after_copies(copied: bool, wine: bool, nvidia: bool) -> bool {
+    copied && wine && nvidia
+}
+
+/// [`barrier_after_copies`] on this host; said once.
+fn barrier_here(copied: bool) -> bool {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let HostFacts { wine, nvidia } = host_facts();
+    let barrier = barrier_after_copies(copied, wine, nvidia);
+    if barrier && !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!("host ray tracing: builds wait for the position copies (NVIDIA under Wine)");
+    }
+    barrier
+}
+
+/// What host workarounds ask of this host: Wine, and the card's vendor.
+#[derive(Clone, Copy)]
+struct HostFacts {
+    /// It runs under Wine.
+    wine: bool,
+    /// Its card is a discrete NVIDIA one.
+    nvidia: bool,
+}
+
+/// This host's [`HostFacts`]; asked once.
+fn host_facts() -> HostFacts {
+    static FACTS: OnceLock<HostFacts> = OnceLock::new();
+    *FACTS.get_or_init(|| HostFacts {
+        wine: crate::host::on_wine(),
+        nvidia: host().is_some_and(|h| h.is_discrete_nvidia()),
+    })
+}
 
 /// Whether a structure is kept whole: on an NVIDIA card under Wine, one built with
 /// `ALLOW_UPDATE`. Its compacted size is answered as its full size (written by the CPU, no
@@ -3563,11 +3620,8 @@ impl AsClone {
 
 /// [`kept_whole`] on this host; said once.
 fn keeps_whole(updatable: bool) -> bool {
-    static HOST: OnceLock<(bool, bool)> = OnceLock::new();
     static SAID: AtomicBool = AtomicBool::new(false);
-    let &(wine, nvidia) = HOST.get_or_init(|| {
-        (crate::host::on_wine(), host().is_some_and(|h| h.is_discrete_nvidia()))
-    });
+    let HostFacts { wine, nvidia } = host_facts();
     let whole = kept_whole(updatable, wine, nvidia);
     if whole && !SAID.swap(true, Ordering::Relaxed) {
         tracing::info!("host ray tracing: NVIDIA under Wine, structures that take updates are not compacted (#2426)");
@@ -5407,5 +5461,32 @@ mod kept_whole_tests {
         assert!(!kept_whole(true, false, true));
         assert!(!kept_whole(true, true, false));
         assert!(!kept_whole(false, false, false));
+    }
+}
+
+#[cfg(test)]
+mod barrier_after_copies_tests {
+    use super::barrier_after_copies;
+
+    #[test]
+    fn on_nvidia_under_wine_a_call_with_copies_asks_for_a_barrier() {
+        assert!(barrier_after_copies(true, true, true));
+    }
+
+    #[test]
+    fn calls_without_copies_put_none() {
+        assert!(!barrier_after_copies(false, true, true));
+        assert!(!barrier_after_copies(false, false, false));
+    }
+
+    #[test]
+    fn native_windows_puts_none() {
+        assert!(!barrier_after_copies(true, false, true));
+        assert!(!barrier_after_copies(true, false, false));
+    }
+
+    #[test]
+    fn other_vendors_under_wine_put_none() {
+        assert!(!barrier_after_copies(true, true, false));
     }
 }
