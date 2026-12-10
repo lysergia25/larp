@@ -381,7 +381,7 @@ struct Parts {
     driver: Option<u32>,
     blackwell: bool,
     /// What the static samplers' places in a name are this run
-    /// (`super::samplers::identity`): the list's, none, or this run's own.
+    /// (`super::samplers::identity`): the order's, whole or in part, or none.
     samplers: &'static [u8],
     /// The loaded D3D12 runtime's modules: path, size and time.
     modules: [Vec<u8>; 2],
@@ -639,8 +639,10 @@ mod tests {
             ("driver version", |p| p.driver = Some(61665)),
             ("driver unknown", |p| p.driver = None),
             ("blackwell", |p| p.blackwell = true),
-            // The static samplers' places: a refused list, or no order kept.
-            ("samplers refused", |p| p.samplers = b"this run's places"),
+            // The static samplers' places: part of the order, or no order kept.
+            ("samplers in part", |p| {
+                p.samplers = b"title places\x18\0\0\0"
+            }),
             ("samplers unordered", |p| p.samplers = b"unordered"),
             ("d3d12", |p| p.modules[0].push(b'!')),
             ("d3d12core", |p| p.modules[1] = b"D3D12Core.dll: C:/w/D3D12Core.dll".to_vec()),
