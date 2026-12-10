@@ -674,12 +674,14 @@ impl Hosted {
         self.viewed.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(w, _)| w == words).map(|&(_, stamp)| stamp)
     }
 
-    /// A host view of `words` was made with `stamp` submissions started
-    /// (the first note of a view is kept).
+    /// A host view of `words` was made with `stamp` submissions started,
+    /// or none is made of them ([`NO_VIEW`]); the first note of a view is
+    /// kept.
     pub(crate) fn view_noted(&self, words: &[u32; 10], stamp: u64) {
         let mut viewed = self.viewed.lock().unwrap_or_else(|e| e.into_inner());
         if !viewed.iter().any(|(w, _)| w == words) {
             viewed.push((*words, stamp));
+            VIEWS_MOST.fetch_max(viewed.len() as u64, Relaxed);
         }
     }
 
@@ -694,6 +696,20 @@ impl Hosted {
 /// started when it was made) with `finished` submissions finished.
 fn views_old_at(viewed: &[([u32; 10], u64)], finished: u64) -> bool {
     viewed.iter().all(|&(_, stamp)| finished >= stamp)
+}
+
+/// The note of words no host view is made of (a texture the host had no
+/// memory for, a view that does not fit its texture: the slot reads null):
+/// nothing to wait for.
+pub(crate) const NO_VIEW: u64 = 0;
+
+/// Whether a title slot waits before it is made of a view noted with
+/// `stamp` (the submissions started when it was made; `None`: no view was
+/// made ahead, and the slot's write would make it), with `finished`
+/// submissions finished. A view with no note waits as a young one does:
+/// only a view known to be older than every list on the card is shown.
+fn view_young_at(stamp: Option<u64>, finished: u64) -> bool {
+    stamp.is_none_or(|s| finished < s)
 }
 
 /// A slot is made of a registry texture only with a host view older than
@@ -753,9 +769,19 @@ pub(crate) fn view_age_watched() -> bool {
     view_age_mode() != VIEW_AGE_UNWATCHED
 }
 
-/// Slots made of a registry texture by its view's age then: older than
-/// every running submission; younger than one; with nothing running.
+/// Title slots made of a registry texture by its view's age then: older
+/// than every running submission; younger than one; with nothing running.
 pub(crate) static VIEW_AGES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Views first made in a list's own slot (`crate::descriptor::stage`,
+/// which only lists recorded after the making read).
+pub(crate) static VIEWS_BY_LISTS: AtomicU64 = AtomicU64::new(0);
+
+/// Title slots that waited for a view with no note ([`view_young_at`]).
+static VIEW_UNNOTED: AtomicU64 = AtomicU64::new(0);
+
+/// The most views noted of one texture.
+static VIEWS_MOST: AtomicU64 = AtomicU64::new(0);
 
 /// The view-age counts, said once in 60 calls (a call a second).
 pub(crate) fn view_age_line() {
@@ -765,13 +791,17 @@ pub(crate) fn view_age_line() {
     }
     let ages: [u64; 3] = std::array::from_fn(|i| VIEW_AGES[i].load(Relaxed));
     tracing::info!(
-        "  view age ({}): {} views made ahead; slots made of a registry texture: {} of a view older than every running \
-         submission, {} of a younger one, {} with nothing running",
+        "  view age ({}): {} views made ahead; title slots made of a registry texture: {} of a view older than every \
+         running submission, {} of a younger one, {} with nothing running; {} waited for a view not made ahead; {} views \
+         first made in a list's own slot; at most {} views of one texture",
         if view_age() { "on" } else { "off" },
         crate::descriptor::host::PREVIEWS.load(Relaxed),
         ages[0],
         ages[1],
         ages[2],
+        VIEW_UNNOTED.load(Relaxed),
+        VIEWS_BY_LISTS.load(Relaxed),
+        VIEWS_MOST.load(Relaxed),
     );
 }
 
@@ -995,7 +1025,7 @@ fn read_late(late: &Late, by_drain: bool) {
     if view_age()
         && let Some(words) = late.hosted.first_view.get()
     {
-        crate::descriptor::host::preview(&late.hosted, words);
+        crate::descriptor::host::preview(&late.hosted, words, if by_drain { Maker::Drain } else { Maker::Thread });
     }
     if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
         if settle(Bytes::Read(None, 0)) {
@@ -1942,9 +1972,11 @@ struct MakingSeen {
 /// Whether a write that shows `new` in a slot now comes before every list
 /// that can read the slot is ordered after its copy: `None` if not; else
 /// whether nothing runs on the card (the copy not sent yet, every
-/// submission started has finished).
-fn exposure(new: &Hosted) -> Option<bool> {
-    (!new.copied_before_any_reader()).then(|| crate::host::finished() >= crate::host::started())
+/// submission started has finished). `young`: its view is not known to be
+/// older than every list on the card ([`view_young_at`]), which is no
+/// better than a copy not run yet.
+fn exposure(new: &Hosted, young: bool) -> Option<bool> {
+    (young || !new.copied_before_any_reader()).then(|| crate::host::finished() >= crate::host::started())
 }
 
 /// Counts a write that came while a list could run before the copy (a
@@ -2100,7 +2132,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     if view_age()
         && let Ok((hosted, words)) = with_registry(|r| find(r, view)).texture
     {
-        crate::descriptor::host::preview(&hosted, &words);
+        crate::descriptor::host::preview(&hosted, &words, Maker::Slot);
     }
     let (texture, found) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
@@ -2179,9 +2211,21 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         // Held on what it shows (below), or made of `texture` and noted so.
         // A slot of any class waits for a view younger than a running
         // submission ([`view_age`]): a list sent before the view was made
-        // must not read it, whatever the slot showed.
-        let young = view_age() && !new.views_old();
-        let early = if class == SHOWED_SAME && !young { None } else { exposure(&new) };
+        // must not read it, whatever the slot showed. Judged on the note of
+        // the very view the slot would be made of, read under this lock: a
+        // view with none (the registry changed since the making ahead
+        // above, or that making failed) waits too ([`view_young_at`]), and
+        // the drain's making of the due slot makes it ahead again.
+        let stamp = match &texture.texture {
+            Ok((hosted, words)) if view_age() => Some(hosted.view_stamp(words)),
+            // (Made null, or not watched: no view to wait for.)
+            _ => None,
+        };
+        let young = stamp.is_some_and(|s| view_young_at(s, crate::host::finished()));
+        if stamp == Some(None) {
+            VIEW_UNNOTED.fetch_add(1, Relaxed);
+        }
+        let early = if class == SHOWED_SAME && !young { None } else { exposure(&new, young) };
         let keep = early.is_some() && (young || matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING));
         if !keep {
             r.show(handle, view, &texture);
@@ -5049,12 +5093,13 @@ pub mod mips {
 
 #[cfg(test)]
 mod view_age_tests {
-    use super::{VIEW_AGE_COUNTED, VIEW_AGE_HELD, VIEW_AGE_UNWATCHED, view_age_mode_of, views_old_at};
+    use super::{NO_VIEW, VIEW_AGE_COUNTED, VIEW_AGE_HELD, VIEW_AGE_UNWATCHED, view_age_mode_of, view_young_at, views_old_at};
 
     #[test]
     fn a_view_is_old_once_every_submission_started_before_it_has_finished() {
         let (a, b) = ([1u32; 10], [2u32; 10]);
-        // No view yet: nothing a list on the card could read too early.
+        // No view noted: none of them keeps the texture's holds from
+        // being tried again (`due`; a slot's own view is judged apart).
         assert!(views_old_at(&[], 0));
         // Made with 5 submissions started: young until the fifth finishes.
         assert!(!views_old_at(&[(a, 5)], 4));
@@ -5062,6 +5107,20 @@ mod view_age_tests {
         // Every view of the texture counts: the youngest decides.
         assert!(!views_old_at(&[(a, 5), (b, 9)], 8));
         assert!(views_old_at(&[(a, 5), (b, 9)], 9));
+    }
+
+    #[test]
+    fn a_slot_waits_for_a_view_that_is_young_or_was_not_made_ahead() {
+        // Not made ahead (the making failed, or the registry changed
+        // after it): the slot's write would make it, so the slot waits,
+        // however many submissions have finished.
+        assert!(view_young_at(None, 0));
+        assert!(view_young_at(None, u64::MAX));
+        // Made with 5 submissions started: waits until the fifth finishes.
+        assert!(view_young_at(Some(5), 4));
+        assert!(!view_young_at(Some(5), 5));
+        // Words no view is made of (the slot reads null): nothing to wait for.
+        assert!(!view_young_at(Some(NO_VIEW), 0));
     }
 
     #[test]

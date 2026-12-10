@@ -1971,7 +1971,7 @@ impl HostHeap {
                 // so a mip handle's exchange or a release after the
                 // judgement finds the slot and acts on it once this making
                 // lets the lock go.
-                let event = make_event_found(self.cpu(index), found.take());
+                let event = make_event_found(self.cpu(index), found.take(), true);
                 match (&event, making) {
                     // No entry for it yet: the slot reads null and is not
                     // counted made, so the record's event, which writes
@@ -3800,15 +3800,16 @@ fn make_event(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
-    make_event_found(at, crate::texevents::lookup(view))
+    make_event_found(at, crate::texevents::lookup(view), false)
 }
 
 /// [`make_event`] of what the registry had for the view when it was read
-/// (`crate::texevents` `lookup`; a title slot's making: what
+/// (`crate::texevents` `lookup`; a title slot's making, `judged`: what
 /// `crate::texevents::hold` judged).
 fn make_event_found(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
+    judged: bool,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
     let host = host()?;
     let (hosted, words) = match found {
@@ -3842,7 +3843,10 @@ fn make_event_found(
     // SAFETY: a live texture and a slot of our heap.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     // The view's age at this write (`crate::texevents::view_age`): a view
-    // first made here is noted now.
+    // first made here is noted now. A title slot's is counted by its age
+    // (lists already on the card read the slot); a view first made in a
+    // list's own slot is counted apart (only lists recorded after this
+    // read that slot, `super::stage`).
     if crate::texevents::view_age_watched() {
         use std::sync::atomic::Ordering::Relaxed;
         let (started, finished) = (crate::host::started(), crate::host::finished());
@@ -3850,14 +3854,18 @@ fn make_event_found(
         if stamp.is_none() {
             hosted.view_noted(&words, started);
         }
-        let age = if finished >= started {
-            2
-        } else if stamp.is_some_and(|s| finished >= s) {
-            0
-        } else {
-            1
-        };
-        crate::texevents::VIEW_AGES[age].fetch_add(1, Relaxed);
+        if judged {
+            let age = if finished >= started {
+                2
+            } else if stamp.is_some_and(|s| finished >= s) {
+                0
+            } else {
+                1
+            };
+            crate::texevents::VIEW_AGES[age].fetch_add(1, Relaxed);
+        } else if stamp.is_none() {
+            crate::texevents::VIEWS_BY_LISTS.fetch_add(1, Relaxed);
+        }
     }
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
     Some((Some(texture.clone()), hosted))
@@ -3867,8 +3875,12 @@ fn make_event_found(
 /// of ([`make_event_found`]), made now in a slot of a heap no list reads,
 /// if it was not made yet (`crate::texevents::view_age`): the host keeps a
 /// texture's views by description, so the slot's write later finds this
-/// one. Noted with the number of the last submission started.
-pub(crate) fn preview(hosted: &crate::texevents::Hosted, words: &[u32; 10]) {
+/// one. Noted with the number of the last submission started; words that
+/// slot's write makes no view of (the same checks) are noted so
+/// (`crate::texevents::NO_VIEW`). Left without a note only if the view
+/// could not be made here: a title slot then waits and this is tried again
+/// (`crate::texevents::hold`). `by`: who asks, if the texture is made now.
+pub(crate) fn preview(hosted: &crate::texevents::Hosted, words: &[u32; 10], by: crate::texevents::Maker) {
     struct Scratch(ID3D12DescriptorHeap);
     // SAFETY: D3D12 heaps are free-threaded; the slot is written under the lock.
     unsafe impl Send for Scratch {}
@@ -3877,9 +3889,13 @@ pub(crate) fn preview(hosted: &crate::texevents::Hosted, words: &[u32; 10]) {
         return;
     }
     let Some(host) = host() else { return };
-    let Some(texture) = hosted.texture(crate::texevents::Maker::Slot) else { return };
+    let Some(texture) = hosted.texture(by) else {
+        hosted.view_noted(words, crate::texevents::NO_VIEW);
+        return;
+    };
     let mut desc = srv_desc(words);
     if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+        hosted.view_noted(words, crate::texevents::NO_VIEW);
         return;
     }
     let mut scratch = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
