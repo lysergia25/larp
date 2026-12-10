@@ -2240,6 +2240,51 @@ fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
+/// The lower level clamp (`ResourceMinLODClamp`) of a plain 2D shader view,
+/// if above 0; `None` for any other view. Point samples read as texel loads
+/// (`larp_shader::emit::set_host_point_loads`) take only plain 2D views, and
+/// a load may not obey that clamp where the sample does.
+fn texture_2d_min_lod(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Option<f32> {
+    if desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D {
+        return None;
+    }
+    // SAFETY: a 2D view's union member.
+    let clamp = unsafe { desc.Anonymous.Texture2D.ResourceMinLODClamp };
+    (clamp > 0.0).then_some(clamp)
+}
+
+/// With point samples read as texel loads: the title's plain 2D views with a
+/// lower level clamp ([`texture_2d_min_lod`]), each distinct one logged
+/// once with how many there were so far. None in a session is evidence that
+/// those loads read what the samples did; any says they may not.
+fn note_min_lod(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) {
+    if !larp_shader::emit::host_point_loads() {
+        return;
+    }
+    let Some(clamp) = texture_2d_min_lod(desc) else {
+        return;
+    };
+    static SEEN: Mutex<(u64, Vec<(i32, u32, u32, u32)>)> = Mutex::new((0, Vec::new()));
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.0 += 1;
+    // SAFETY: a 2D view's union member.
+    let view = unsafe { desc.Anonymous.Texture2D };
+    let key = (desc.Format.0, view.MostDetailedMip, view.MipLevels, clamp.to_bits());
+    if seen.1.len() < 64 && !seen.1.contains(&key) {
+        seen.1.push(key);
+        tracing::warn!(
+            format = desc.Format.0,
+            first = view.MostDetailedMip,
+            levels = view.MipLevels,
+            clamp,
+            views = seen.0,
+            "shader view: a 2D view with a lower level clamp, which point samples read as texel \
+             loads may not obey ({}=0 keeps the samples)",
+            larp_shader::emit::POINT_LOADS_SWITCH
+        );
+    }
+}
+
 fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
@@ -2501,7 +2546,15 @@ pub(super) fn shifts_line(frames: f64) {
 /// without the raw flag, with strides the host has no structured buffers
 /// for. Since every buffer view of the heap is made for shaders that pick
 /// them by index, one such view ended the run.
-fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bool, width: u64) -> bool {
+fn buffer_view_ok(
+    format: DXGI_FORMAT,
+    first: u64,
+    count: u32,
+    stride: u32,
+    raw: bool,
+    width: u64,
+    uav: bool,
+) -> bool {
     use crate::resource::family;
     let f = format.0 as u32;
     let element = if raw {
@@ -2529,6 +2582,77 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
             .checked_add(u64::from(count))
             .and_then(|end| end.checked_mul(element))
             .is_some_and(|end| end <= width)
+        && (raw || stride > 0 || {
+            // VKD3D-Proton derives the typed UAV bit from storage images.
+            // Buffer UAVs use storage texel buffers, e.g. R32G32B32_FLOAT on RADV.
+            let required = if uav && !crate::host::on_wine() {
+                D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW
+            } else {
+                D3D12_FORMAT_SUPPORT1_BUFFER
+            };
+            buffer_format_support(format).0 & required.0 == required.0
+        })
+}
+
+fn buffer_srv_view_ok(format: DXGI_FORMAT, buffer: &D3D12_BUFFER_SRV, width: u64) -> bool {
+    buffer_view_ok(
+        format,
+        buffer.FirstElement,
+        buffer.NumElements,
+        buffer.StructureByteStride,
+        buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0,
+        width,
+        false,
+    )
+}
+
+fn buffer_uav_view_ok(format: DXGI_FORMAT, buffer: &D3D12_BUFFER_UAV, width: u64) -> bool {
+    buffer_view_ok(
+        format,
+        buffer.FirstElement,
+        buffer.NumElements,
+        buffer.StructureByteStride,
+        buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0,
+        width,
+        true,
+    )
+}
+
+/// Typed buffer views need the device's format support as well as a legal
+/// byte range. An element size alone does not imply buffer support.
+fn buffer_format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
+    // All formats whose size `resource::element` knows fit here. Each is
+    // queried once for the process's host device, with no lock afterwards.
+    static FORMATS: [std::sync::OnceLock<D3D12_FORMAT_SUPPORT1>; 256] =
+        [const { std::sync::OnceLock::new() }; 256];
+    let Some(slot) = FORMATS.get(format.0 as usize) else {
+        return D3D12_FORMAT_SUPPORT1_NONE;
+    };
+    if let Some(&cached) = slot.get() {
+        return cached;
+    }
+    let Some(host) = host() else {
+        return D3D12_FORMAT_SUPPORT1_NONE;
+    };
+    *slot.get_or_init(|| {
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: format,
+            ..Default::default()
+        };
+        // SAFETY: a plain query into our own structure.
+        let asked = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                size_of_val(&support) as u32,
+            )
+        };
+        if asked.is_ok() {
+            support.Support1
+        } else {
+            D3D12_FORMAT_SUPPORT1_NONE
+        }
+    })
 }
 
 /// How many of `count` elements of `element` bytes from `first` on lie in
@@ -3077,7 +3201,7 @@ fn buffer_srv_on(
         );
         return None;
     }
-    if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+    if !buffer_srv_view_ok(desc.Format, buffer, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, false, address, len, element, first);
@@ -3209,7 +3333,7 @@ fn buffer_uav(
         );
         return None;
     }
-    if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+    if !buffer_uav_view_ok(desc.Format, buffer, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, true, address, len, element, first);
@@ -3581,6 +3705,9 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 {
                     return None;
                 }
+                if let Some(d) = &desc {
+                    note_min_lod(d);
+                }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
                     device.CreateShaderResourceView(
@@ -3767,6 +3894,7 @@ fn make_event_found(
     }
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
+    note_min_lod(&desc);
     // SAFETY: a live texture and a slot of our heap.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
@@ -4312,6 +4440,30 @@ mod tests {
         // keeps the title's count (and is refused as past the end).
         assert_eq!(elements_inside(182452224 / 4, 16, 4, 182452224), 16);
         assert_eq!(elements_inside(182452224 / 4 - 1, 16, 4, 182452224), 1);
+    }
+
+    /// A plain 2D view's lower level clamp, which a point sample read as a
+    /// texel load may not obey, is found; a clamp of 0 and the clamps of
+    /// other dimensions (whose samples stay samples) are not.
+    #[test]
+    fn a_2d_view_with_a_lower_level_clamp_is_found() {
+        // Format (R9G9B9E5), dimension, mapping, a pad, then the dimension's words.
+        let srv = |dimension, words: [u32; 6]| {
+            let mut desc = [67, dimension, 0x1688, 0, 0, 0, 0, 0, 0, 0];
+            desc[4..].copy_from_slice(&words);
+            srv_desc(&desc)
+        };
+        // Texture2D: first level, levels, plane, clamp.
+        let two_d = |clamp: f32| srv(4, [0, 13, 0, clamp.to_bits(), 0, 0]);
+        assert_eq!(texture_2d_min_lod(&two_d(2.0)), Some(2.0));
+        assert_eq!(texture_2d_min_lod(&two_d(0.5)), Some(0.5));
+        assert_eq!(texture_2d_min_lod(&two_d(0.0)), None);
+        // Texture2DArray: first level, levels, first slice, slices, plane, clamp.
+        let array = srv(5, [0, 13, 0, 1, 0, 2.0f32.to_bits()]);
+        assert_eq!(texture_2d_min_lod(&array), None);
+        // TextureCube: first level, levels, clamp.
+        let cube = srv(9, [0, 13, 2.0f32.to_bits(), 0, 0, 0]);
+        assert_eq!(texture_2d_min_lod(&cube), None);
     }
 
     /// Typed buffer views of integer formats are marked in the table of
@@ -5301,5 +5453,100 @@ mod tests {
         // SAFETY: a valid slot of a live heap.
         unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, None, heap.cpu(0)) };
         assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
+    }
+
+    #[test]
+    fn formats_without_buffer_support_fail_the_host_check() {
+        let Some(host) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        for format in [DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_D32_FLOAT] {
+            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+                Format: format,
+                ..Default::default()
+            };
+            // SAFETY: a plain query into our own structure.
+            unsafe {
+                host.device.CheckFeatureSupport(
+                    D3D12_FEATURE_FORMAT_SUPPORT,
+                    (&raw mut support).cast(),
+                    size_of_val(&support) as u32,
+                )
+            }
+            .unwrap();
+            let supports_buffer = support.Support1.0 & D3D12_FORMAT_SUPPORT1_BUFFER.0 != 0;
+            if format == DXGI_FORMAT_D32_FLOAT || !crate::host::on_wine() {
+                assert!(!supports_buffer, "format {} unexpectedly supports buffers", format.0);
+            }
+            assert_eq!(
+                buffer_view_ok(format, 0, 16, 0, false, 4096, false),
+                supports_buffer,
+                "buffer validation disagrees with host format support for format {}",
+                format.0
+            );
+        }
+    }
+
+    #[test]
+    fn a_srv_buffer_format_is_not_necessarily_a_uav_format() {
+        let Some(host) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        let format = DXGI_FORMAT_R32G32B32_FLOAT;
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: format,
+            ..Default::default()
+        };
+        // SAFETY: a plain query into our own structure.
+        unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                size_of_val(&support) as u32,
+            )
+        }
+        .unwrap();
+        assert_ne!(support.Support1.0 & D3D12_FORMAT_SUPPORT1_BUFFER.0, 0);
+        let expected_uav =
+            crate::host::on_wine() || support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0;
+        assert!(buffer_view_ok(format, 0, 16, 0, false, 4096, false));
+        assert_eq!(buffer_view_ok(format, 0, 16, 0, false, 4096, true), expected_uav);
+    }
+
+    #[test]
+    fn buffer_view_callers_validate_by_descriptor_type() {
+        let Some(_) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        let format = DXGI_FORMAT_R32G32B32_FLOAT;
+        let srv = D3D12_BUFFER_SRV { NumElements: 16, ..Default::default() };
+        let uav = D3D12_BUFFER_UAV { NumElements: 16, ..Default::default() };
+        assert!(buffer_srv_view_ok(format, &srv, 4096));
+        assert_eq!(
+            buffer_uav_view_ok(format, &uav, 4096),
+            buffer_view_ok(format, 0, 16, 0, false, 4096, true),
+        );
+    }
+
+    #[test]
+    fn supported_typed_buffer_views_stay_available() {
+        let Some(_) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        for format in [DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT] {
+            for uav in [false, true] {
+                assert!(buffer_view_ok(format, 2, 16, 0, false, 4096, uav));
+                assert!(!buffer_view_ok(format, 1020, 16, 0, false, 4096, uav));
+                assert!(!buffer_view_ok(format, 0, 0, 0, false, 4096, uav));
+            }
+        }
+        for uav in [false, true] {
+            assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true, 4096, uav));
+            assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 0, 16, 16, false, 4096, uav));
+        }
     }
 }

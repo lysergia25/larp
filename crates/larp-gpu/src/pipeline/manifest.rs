@@ -447,8 +447,9 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// slot (`view_heap_limit`) and the end of the title's slots there
 /// (`view_title_limit`), whether the host runs waves of 32
 /// (`host_uses_wave32`), the host's float lowering mode
-/// (`host_float_bits`), whether point samples are read as texel loads
-/// (`host_point_loads`), every switch a translation reads
+/// (`host_float_bits`), whether the host is NVIDIA's (`host_nvidia`),
+/// whether point samples are read as texel loads (`host_point_loads`),
+/// every switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
 /// whatever their prefix, so none is left to [`blob_env`]; the sources, that
@@ -462,8 +463,8 @@ fn translation_settings() -> [u8; 32] {
     )
 }
 
-/// [`translation_settings`], with the host's float bits and point loads given so a
-/// test can prove they change the identity.
+/// [`translation_settings`], with the host's float bits and point loads given
+/// so a test can prove they change the identity.
 fn translation_settings_for(float_bits: u32, point_loads: bool) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
@@ -476,6 +477,7 @@ fn translation_settings_for(float_bits: u32, point_loads: bool) -> [u8; 32] {
     // `LARP_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
     // under another mode must not be reused.
     hash.update(&float_bits.to_le_bytes());
+    hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&[u8::from(point_loads)]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
@@ -581,32 +583,17 @@ mod tests {
     fn a_host_float_mode_changes_the_translation_identity() {
         // `shader_cache::build` hashes the same bits; a warm entry made under
         // one mode must not be reused under another.
-        assert_ne!(
-            translation_settings_for(0, false),
-            translation_settings_for(1, false)
-        );
-        assert_ne!(
-            translation_settings_for(1, false),
-            translation_settings_for(0b111, false)
-        );
-        assert_eq!(
-            translation_settings_for(0b101, false),
-            translation_settings_for(0b101, false)
-        );
+        assert_ne!(translation_settings_for(0, false), translation_settings_for(1, false));
+        assert_ne!(translation_settings_for(1, false), translation_settings_for(0b111, false));
+        assert_eq!(translation_settings_for(0b101, false), translation_settings_for(0b101, false));
     }
 
     #[test]
     fn point_loads_change_the_translation_identity() {
         // `shader_cache::build` hashes the same answer: a warm entry made with point
         // samples read as loads must not be reused without, nor the other way.
-        assert_ne!(
-            translation_settings_for(0, false),
-            translation_settings_for(0, true)
-        );
-        assert_eq!(
-            translation_settings_for(0, true),
-            translation_settings_for(0, true)
-        );
+        assert_ne!(translation_settings_for(0, false), translation_settings_for(0, true));
+        assert_eq!(translation_settings_for(0, true), translation_settings_for(0, true));
     }
 
     #[test]

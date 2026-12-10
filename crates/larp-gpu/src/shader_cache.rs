@@ -87,6 +87,9 @@ fn build() -> &'static [u8; 32] {
         // And whether functions return from one block (under Wine).
         hash.update(&[u8::from(larp_shader::emit::single_return())]);
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+        // And whether the host is NVIDIA's, whose graphics stages read user
+        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
+        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
         // And whether point samples are read as texel loads (under Wine on
         // NVIDIA they are, `host.rs`): a translation cached with one must not
         // be served to the other.
