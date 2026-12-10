@@ -90,6 +90,10 @@ fn build() -> &'static [u8; 32] {
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        // And whether point samples are read as texel loads (under Wine on
+        // NVIDIA they are, `host.rs`): a translation cached with one must not
+        // be served to the other.
+        hash.update(&[u8::from(larp_shader::emit::host_point_loads())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
