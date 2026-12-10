@@ -152,7 +152,7 @@ pub fn run(
     //       no controller at all                   -> keyboard key caps
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
-    //   LARP_PROMPTS=xbox: keep stock Xbox prompts
+    //   LARP_PROMPTS=xbox|pad: keep stock Xbox prompts
     {
         use larp_game::prompts::Style;
         let asked = prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref());
@@ -784,9 +784,10 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
         "keyboard",
         "kb",
         "xbox",
+        "pad",
     ];
     match larp_core::switch::word_in("LARP_PROMPTS", value, &words) {
-        Some("xbox") => PromptsAsked::Xbox,
+        Some("xbox" | "pad") => PromptsAsked::Xbox,
         Some("playstation" | "ps" | "dualsense") => PromptsAsked::Forced(Style::PlayStation),
         Some("keys" | "keycaps" | "keyboard" | "kb") => PromptsAsked::Forced(Style::KeyCaps),
         _ => PromptsAsked::Auto,
@@ -875,6 +876,8 @@ mod prompt_style_tests {
         assert_eq!(prompts_asked(None), PromptsAsked::Auto, "unset");
         assert_eq!(asked("auto"), PromptsAsked::Auto);
         assert_eq!(asked("xbox"), PromptsAsked::Xbox);
+        assert_eq!(asked("pad"), PromptsAsked::Xbox, "the alias the #1157 thread gives");
+        assert_eq!(asked(" Pad "), PromptsAsked::Xbox);
         for v in ["playstation", "ps", "dualsense", " PS "] {
             assert_eq!(asked(v), PromptsAsked::Forced(Style::PlayStation), "{v:?}");
         }
