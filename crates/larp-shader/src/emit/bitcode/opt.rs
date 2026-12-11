@@ -2848,6 +2848,44 @@ mod tests {
             .collect()
     }
 
+    /// A thread's own variable (`Module::private_global`) is memory, not a constant table: a
+    /// load of it in a loop, after the loop's own store, is not replaced by a load from before
+    /// the loop.
+    #[test]
+    fn loads_of_a_threads_own_variable_are_not_reused_past_its_store() {
+        let mut k = kit();
+        let (k0, k1, k8) = (k.m.i32(0), k.m.i32(1), k.m.i32(8));
+        let own = k.m.private_global("own", k0);
+        let (h, x) = (k.m.new_block(), k.m.new_block());
+        let before = k.m.load(k.b, own);
+        k.m.call(k.b, k.writes, vec![before, k0]);
+        k.m.terminate(k.b, Term::Br(h));
+        let now = k.m.load(h, own);
+        let next = k.m.bin(h, Bin::Add, now, k1);
+        k.m.store(h, own, next);
+        let more = k.m.cmp(h, pred::IULT, next, k8);
+        k.m.terminate(h, Term::CondBr(more, h, x));
+        k.m.call(x, k.writes, vec![next, k1]);
+        k.m.terminate(x, Term::Ret);
+
+        k.m.optimise(ALL);
+        let loads = |b: usize| {
+            k.m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::Load(_)))
+                .count()
+        };
+        assert_eq!(loads(h), 1, "the loop reads the variable on every pass");
+        let stores = k.m.blocks[h]
+            .body
+            .iter()
+            .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::Store(V::Global(_), _)))
+            .count();
+        assert_eq!(stores, 1, "the loop writes the variable on every pass");
+        k.m.write();
+    }
+
     #[test]
     fn simplify_cfg_coalesces_chains_dead_diamonds_and_unlocks_cross_block_loads() {
         // 1. Chain `entry -> b1 -> b2` with chained single-pred phis and duplicate

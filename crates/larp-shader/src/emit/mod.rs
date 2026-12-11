@@ -109,6 +109,9 @@ mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
+/// One loop budget per thread where limited loops nest.
+#[cfg(test)]
+mod loop_budget_tests;
 /// `LARP_LOOP_EXIT`'s stuck flag is each invocation's own, run on the host GPU.
 #[cfg(all(test, windows))]
 mod loop_exit_tests;
