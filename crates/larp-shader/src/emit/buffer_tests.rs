@@ -118,7 +118,7 @@ mod gpu {
     use windows::Win32::Graphics::Dxgi::*;
     use windows::core::Interface;
 
-    use super::super::host::Host;
+    use super::super::host::{Host, on_software_adapter};
     use super::super::{HostShader, lower, validator};
     use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
     use crate::{io, ir, resource, structure};
@@ -436,11 +436,7 @@ mod gpu {
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-                if let Some(made) = &device
-                    && let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
-                    && let Ok(desc) = adapter.GetDesc1()
-                    && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
-                {
+                if device.as_ref().is_some_and(on_software_adapter) {
                     return Err("the default device is the software adapter".to_owned());
                 }
             }
@@ -454,6 +450,15 @@ mod gpu {
             }
             Ok(Host { device })
         }
+    }
+
+    /// [`device`]`(false)` for checks only a hardware adapter answers, or
+    /// `None` (printing the reason) when there is no hardware device, a
+    /// software adapter included.
+    fn hardware_device() -> Option<Host> {
+        device(false)
+            .inspect_err(|e| eprintln!("no SM 6.6 hardware device ({e}); hardware check skipped"))
+            .ok()
     }
 
     fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
@@ -2226,7 +2231,7 @@ mod gpu {
         let _one = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let Ok(host) = device(false) else {
+        let Some(host) = hardware_device() else {
             return;
         };
         let prev_nv = lower::TEST_HOST_NVIDIA.replace(Some(true));
@@ -2469,7 +2474,7 @@ mod gpu {
         let _one = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Ok(host) = device(false) {
+        if let Some(host) = hardware_device() {
             let lo_body = [0xD765_0000u32, 193 | ((128 + 5) << 9)];
             let lo_shader = build_cs_with(&lo_body, false, [32, 1, 1], false, false);
             let got = run(&host, &lo_shader, &[[0, 0, 0, 0]], None).expect("hardware mbcnt_lo");
@@ -3266,7 +3271,7 @@ mod gpu {
         let _one = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Ok(host) = device(false) {
+        if let Some(host) = hardware_device() {
             let pattern = [0xDEADBEEFu32, 0x7FC0_0001, 0x8000_0000, 0x1234_5678];
             let got = run(&host, &shader, &[pattern], None).expect("hardware rawBufferLoad.i32");
             assert_eq!(

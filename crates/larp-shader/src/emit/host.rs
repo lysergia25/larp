@@ -1,12 +1,13 @@
 //! Host D3D12 checks for emitted shaders: pipeline creation.
 
-use std::ffi::CString;
+use std::ffi::{CString, c_char, c_void};
 
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::core::{Interface, PCSTR};
+use windows::core::{HRESULT, Interface, PCSTR};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 
 use super::HostShader;
 use super::container::SigElement;
@@ -90,18 +91,11 @@ impl Host {
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-                // A machine without a graphics card gives the software
-                // adapter as its default device: that is no hardware
-                // device, and is refused as where there is none.
-                if let Some(made) = &device {
-                    let factory: IDXGIFactory4 =
-                        CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-                    if let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
-                        && let Ok(desc) = adapter.GetDesc1()
-                        && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
-                    {
-                        return Err("the default device is the software adapter".to_owned());
-                    }
+                // A default device on a software adapter (WARP, or a
+                // software Vulkan device behind vkd3d-proton) is no
+                // hardware device, and is refused as where there is none.
+                if device.as_ref().is_some_and(on_software_adapter) {
+                    return Err("the default device is the software adapter".to_owned());
                 }
             }
             let device = device.ok_or("no device")?;
@@ -595,5 +589,135 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+    }
+}
+
+/// Whether `device` was made on a software adapter: WARP, another adapter
+/// DXGI flags as software, or, under vkd3d-proton, a Vulkan device of the
+/// CPU type (such as lavapipe). Wine's and DXVK's DXGI flag no adapter as
+/// software, so there only the Vulkan device behind the D3D12 one tells a
+/// software device from a graphics card.
+pub(crate) fn on_software_adapter(device: &ID3D12Device) -> bool {
+    // SAFETY: DXGI calls on a live device.
+    let dxgi_software = unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+            .and_then(|a| a.GetDesc1())
+            .is_ok_and(|desc| {
+                desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+                    || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c)
+            })
+    };
+    dxgi_software || vulkan_device_type(device) == Some(VK_PHYSICAL_DEVICE_TYPE_CPU)
+}
+
+/// vkd3d-proton's `ID3D12DXVKInteropDevice`.
+const IID_D3D12_DXVK_INTEROP_DEVICE: windows::core::GUID =
+    windows::core::GUID::from_u128(0x39da4e09_bd1c_4198_9fae_86bbe3be41fd);
+
+/// `ID3D12DXVKInteropDevice`'s method table, up to `GetVulkanHandles`.
+#[repr(C)]
+struct InteropVtbl {
+    _base: windows::core::IUnknown_Vtbl,
+    /// `GetDXGIAdapter`, `GetInstanceExtensions`, `GetDeviceExtensions`,
+    /// `GetDeviceFeatures`.
+    _before: [usize; 4],
+    get_vulkan_handles: unsafe extern "system" fn(
+        this: *mut c_void,
+        instance: *mut *mut c_void,
+        physical_device: *mut *mut c_void,
+        device: *mut *mut c_void,
+    ) -> HRESULT,
+}
+
+/// `VK_PHYSICAL_DEVICE_TYPE_CPU`, a `VkPhysicalDeviceType`.
+const VK_PHYSICAL_DEVICE_TYPE_CPU: i32 = 4;
+
+/// The `deviceType` of the Vulkan physical device behind `device`, when
+/// vkd3d-proton made it; `None` for any other D3D12 implementation.
+fn vulkan_device_type(device: &ID3D12Device) -> Option<i32> {
+    /// `VkPhysicalDeviceProperties` up to `deviceType`, with more room
+    /// after it than the rest of the structure takes, so the call can write
+    /// the whole structure.
+    #[repr(C, align(8))]
+    struct Properties {
+        _api_driver_vendor_device: [u32; 4],
+        device_type: i32,
+        _rest: [u8; 1024],
+    }
+    type ProcAddr = Option<unsafe extern "system" fn()>;
+    type GetInstanceProcAddr = unsafe extern "system" fn(*mut c_void, *const c_char) -> ProcAddr;
+    type GetPhysicalDeviceProperties = unsafe extern "system" fn(*mut c_void, *mut Properties);
+
+    let mut instance = std::ptr::null_mut();
+    let mut physical_device = std::ptr::null_mut();
+    let mut vk_device = std::ptr::null_mut();
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: a successful query gives a live interface with one reference,
+    // which `_interop` releases; its method table starts as `InteropVtbl`.
+    // The Vulkan handles are `device`'s and live while it is borrowed.
+    // vkd3d-proton takes the first of `winevulkan.dll` and `vulkan-1.dll`
+    // that loads and exports `vkGetInstanceProcAddr` and keeps it loaded;
+    // its handles are that module's, so finding the loaded module the same
+    // way resolves the call on them. The COM method and the Vulkan entry
+    // points use the system calling convention. `Properties` is larger than
+    // `VkPhysicalDeviceProperties` and as aligned.
+    unsafe {
+        device
+            .query(&IID_D3D12_DXVK_INTEROP_DEVICE, &mut raw)
+            .ok()
+            .ok()?;
+        let _interop = windows::core::IUnknown::from_raw(raw);
+        let vtbl = &**raw.cast::<*const InteropVtbl>();
+        (vtbl.get_vulkan_handles)(raw, &mut instance, &mut physical_device, &mut vk_device)
+            .ok()
+            .ok()?;
+        let get_proc = [c"winevulkan.dll", c"vulkan-1.dll"]
+            .into_iter()
+            .map(|name| GetModuleHandleA(name.as_ptr().cast()))
+            .filter(|module| !module.is_null())
+            .find_map(|module| GetProcAddress(module, c"vkGetInstanceProcAddr".as_ptr().cast()))?;
+        let get_proc: GetInstanceProcAddr = std::mem::transmute(get_proc);
+        let properties = get_proc(instance, c"vkGetPhysicalDeviceProperties".as_ptr())?;
+        let properties: GetPhysicalDeviceProperties = std::mem::transmute(properties);
+        let mut out = Properties {
+            _api_driver_vendor_device: [0; 4],
+            device_type: -1,
+            _rest: [0; 1024],
+        };
+        properties(physical_device, &mut out);
+        Some(out.device_type)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wherever vkd3d-proton made the default device, the Vulkan device
+    /// behind it is read and has a type Vulkan defines; elsewhere the test is
+    /// skipped.
+    #[test]
+    fn a_vkd3d_proton_device_has_a_vulkan_device_type() {
+        let _one = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a D3D12 call with a valid out pointer.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            eprintln!("no D3D12 device; skipped");
+            return;
+        }
+        let device = device.expect("a device");
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: a valid out pointer; a successful query's reference is
+        // released by `IUnknown::from_raw`'s drop.
+        let interop = unsafe { device.query(&IID_D3D12_DXVK_INTEROP_DEVICE, &mut raw) };
+        if interop.is_err() {
+            eprintln!("not vkd3d-proton; skipped");
+            return;
+        }
+        // SAFETY: the query above succeeded, so `raw` holds one reference.
+        drop(unsafe { windows::core::IUnknown::from_raw(raw) });
+        let kind = vulkan_device_type(&device);
+        assert!(matches!(kind, Some(0..=4)), "Vulkan device type {kind:?}");
     }
 }
