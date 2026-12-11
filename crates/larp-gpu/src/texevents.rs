@@ -458,7 +458,7 @@ pub(crate) struct Hosted {
     rest: D3D12_RESOURCE_STATES,
     /// The host views made of it (their words), each with the number of
     /// the last submission started when it was made ([`view_age`]).
-    viewed: Mutex<Vec<([u32; 10], u64)>>,
+    viewed: Mutex<Vec<([u32; 10], ViewNote)>>,
     /// The view words of the event that described it ([`placed`]): the
     /// view made ahead when the texture is made.
     first_view: OnceLock<[u32; 10]>,
@@ -669,20 +669,17 @@ impl Hosted {
         sent != 0 && crate::host::finished() + 1 >= sent && (!view_age() || self.views_old())
     }
 
-    /// The stamp of the host view of `words`, if one was made.
-    pub(crate) fn view_stamp(&self, words: &[u32; 10]) -> Option<u64> {
-        self.viewed.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(w, _)| w == words).map(|&(_, stamp)| stamp)
+    /// What is noted of the host view of `words`, if anything.
+    pub(crate) fn view_note(&self, words: &[u32; 10]) -> Option<ViewNote> {
+        self.viewed.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(w, _)| w == words).map(|&(_, note)| note)
     }
 
-    /// A host view of `words` was made with `stamp` submissions started,
-    /// or none is made of them ([`NO_VIEW`]); the first note of a view is
-    /// kept.
-    pub(crate) fn view_noted(&self, words: &[u32; 10], stamp: u64) {
+    /// Notes of the host view of `words` that it was made, or that none is
+    /// made of them ([`note_view`]).
+    pub(crate) fn view_noted(&self, words: &[u32; 10], note: ViewNote) {
         let mut viewed = self.viewed.lock().unwrap_or_else(|e| e.into_inner());
-        if !viewed.iter().any(|(w, _)| w == words) {
-            viewed.push((*words, stamp));
-            VIEWS_MOST.fetch_max(viewed.len() as u64, Relaxed);
-        }
+        note_view(&mut viewed, words, note);
+        VIEWS_MOST.fetch_max(viewed.len() as u64, Relaxed);
     }
 
     /// Every submission started before any of its views was made has
@@ -692,24 +689,47 @@ impl Hosted {
     }
 }
 
-/// [`Hosted::views_old`] for the views `viewed` (each with the submissions
-/// started when it was made) with `finished` submissions finished.
-fn views_old_at(viewed: &[([u32; 10], u64)], finished: u64) -> bool {
-    viewed.iter().all(|&(_, stamp)| finished >= stamp)
+/// What is noted of a texture's host view of some view words
+/// ([`Hosted::view_noted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewNote {
+    /// Made, with this many submissions started.
+    Made(u64),
+    /// The slot's write makes no view of these words (a texture the host
+    /// had no memory for, a view that does not fit its texture): the slot
+    /// reads null, and there is nothing to wait for.
+    NoView,
 }
 
-/// The note of words no host view is made of (a texture the host had no
-/// memory for, a view that does not fit its texture: the slot reads null):
-/// nothing to wait for.
-pub(crate) const NO_VIEW: u64 = 0;
+/// Notes `note` of the view of `words` among a texture's `viewed`. The
+/// first note that a view was made is kept: the view is as old as its
+/// first making. A note that none is made gives way to a later note that
+/// one was, which counts from then: it is never read as an old view.
+fn note_view(viewed: &mut Vec<([u32; 10], ViewNote)>, words: &[u32; 10], note: ViewNote) {
+    match viewed.iter_mut().find(|(w, _)| w == words) {
+        None => viewed.push((*words, note)),
+        Some((_, was @ ViewNote::NoView)) => *was = note,
+        Some((_, ViewNote::Made(_))) => {}
+    }
+}
 
-/// Whether a title slot waits before it is made of a view noted with
-/// `stamp` (the submissions started when it was made; `None`: no view was
-/// made ahead, and the slot's write would make it), with `finished`
-/// submissions finished. A view with no note waits as a young one does:
-/// only a view known to be older than every list on the card is shown.
-fn view_young_at(stamp: Option<u64>, finished: u64) -> bool {
-    stamp.is_none_or(|s| finished < s)
+/// [`Hosted::views_old`] for the views `viewed` with `finished` submissions
+/// finished (words no view is made of have none to be young).
+fn views_old_at(viewed: &[([u32; 10], ViewNote)], finished: u64) -> bool {
+    viewed.iter().all(|&(_, note)| !matches!(note, ViewNote::Made(stamp) if finished < stamp))
+}
+
+/// Whether a title slot waits before it is made of a view with `note`
+/// (`None`: no view was made ahead, and the slot's write would make it),
+/// with `finished` submissions finished. A view with no note waits as a
+/// young one does: only a view known to be older than every list on the
+/// card is shown.
+fn view_young_at(note: Option<ViewNote>, finished: u64) -> bool {
+    match note {
+        None => true,
+        Some(ViewNote::Made(stamp)) => finished < stamp,
+        Some(ViewNote::NoView) => false,
+    }
 }
 
 /// A slot is made of a registry texture only with a host view older than
@@ -749,15 +769,17 @@ const VIEW_AGE_HELD: u8 = 2;
 /// What [`view_age`] does in this run ([`view_age_mode_of`]).
 pub(crate) fn view_age_mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| view_age_mode_of(std::env::var("LARP_VIEW_AGE").ok().as_deref(), crate::host::on_wine()))
+    *MODE.get_or_init(|| view_age_mode_of(std::env::var_os("LARP_VIEW_AGE").as_deref(), crate::host::on_wine()))
 }
 
 /// The mode for `LARP_VIEW_AGE`'s value and whether we run under Wine:
-/// held under Wine, unwatched on Windows; `0` counts only, any other value
-/// holds.
-fn view_age_mode_of(var: Option<&str>, wine: bool) -> u8 {
-    match var {
-        Some("0") => VIEW_AGE_COUNTED,
+/// held under Wine, unwatched on Windows. An off word (`larp_core::switch`:
+/// `0`, `off`, `false`, `no`) counts only, an on word holds; unset, empty
+/// or any other value (warned of) leaves the platform's default.
+fn view_age_mode_of(var: Option<&std::ffi::OsStr>, wine: bool) -> u8 {
+    const WORDS: [&str; 8] = ["0", "off", "false", "no", "1", "on", "true", "yes"];
+    match larp_core::switch::word_in("LARP_VIEW_AGE", var, &WORDS) {
+        Some("0" | "off" | "false" | "no") => VIEW_AGE_COUNTED,
         Some(_) => VIEW_AGE_HELD,
         None if wine => VIEW_AGE_HELD,
         None => VIEW_AGE_UNWATCHED,
@@ -2216,13 +2238,13 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         // view with none (the registry changed since the making ahead
         // above, or that making failed) waits too ([`view_young_at`]), and
         // the drain's making of the due slot makes it ahead again.
-        let stamp = match &texture.texture {
-            Ok((hosted, words)) if view_age() => Some(hosted.view_stamp(words)),
+        let note = match &texture.texture {
+            Ok((hosted, words)) if view_age() => Some(hosted.view_note(words)),
             // (Made null, or not watched: no view to wait for.)
             _ => None,
         };
-        let young = stamp.is_some_and(|s| view_young_at(s, crate::host::finished()));
-        if stamp == Some(None) {
+        let young = note.is_some_and(|n| view_young_at(n, crate::host::finished()));
+        if note == Some(None) {
             VIEW_UNNOTED.fetch_add(1, Relaxed);
         }
         let early = if class == SHOWED_SAME && !young { None } else { exposure(&new, young) };
@@ -5120,7 +5142,9 @@ pub mod mips {
 
 #[cfg(test)]
 mod view_age_tests {
-    use super::{NO_VIEW, VIEW_AGE_COUNTED, VIEW_AGE_HELD, VIEW_AGE_UNWATCHED, view_age_mode_of, view_young_at, views_old_at};
+    use super::ViewNote::{Made, NoView};
+    use super::{VIEW_AGE_COUNTED, VIEW_AGE_HELD, VIEW_AGE_UNWATCHED, note_view, view_age_mode_of, view_young_at, views_old_at};
+    use std::ffi::OsStr;
 
     #[test]
     fn a_view_is_old_once_every_submission_started_before_it_has_finished() {
@@ -5129,11 +5153,14 @@ mod view_age_tests {
         // being tried again (`due`; a slot's own view is judged apart).
         assert!(views_old_at(&[], 0));
         // Made with 5 submissions started: young until the fifth finishes.
-        assert!(!views_old_at(&[(a, 5)], 4));
-        assert!(views_old_at(&[(a, 5)], 5));
+        assert!(!views_old_at(&[(a, Made(5))], 4));
+        assert!(views_old_at(&[(a, Made(5))], 5));
         // Every view of the texture counts: the youngest decides.
-        assert!(!views_old_at(&[(a, 5), (b, 9)], 8));
-        assert!(views_old_at(&[(a, 5), (b, 9)], 9));
+        assert!(!views_old_at(&[(a, Made(5)), (b, Made(9))], 8));
+        assert!(views_old_at(&[(a, Made(5)), (b, Made(9))], 9));
+        // Words no view is made of have no view to be young.
+        assert!(views_old_at(&[(a, NoView), (b, Made(9))], 9));
+        assert!(!views_old_at(&[(a, NoView), (b, Made(9))], 8));
     }
 
     #[test]
@@ -5144,19 +5171,63 @@ mod view_age_tests {
         assert!(view_young_at(None, 0));
         assert!(view_young_at(None, u64::MAX));
         // Made with 5 submissions started: waits until the fifth finishes.
-        assert!(view_young_at(Some(5), 4));
-        assert!(!view_young_at(Some(5), 5));
+        assert!(view_young_at(Some(Made(5)), 4));
+        assert!(!view_young_at(Some(Made(5)), 5));
+        // Made before any submission: old at once, and not the note of
+        // words no view is made of.
+        assert!(!view_young_at(Some(Made(0)), 0));
+        assert_ne!(Made(0), NoView);
         // Words no view is made of (the slot reads null): nothing to wait for.
-        assert!(!view_young_at(Some(NO_VIEW), 0));
+        assert!(!view_young_at(Some(NoView), 0));
+    }
+
+    #[test]
+    fn a_view_made_after_a_note_of_none_counts_from_its_making() {
+        let (a, b) = ([1u32; 10], [2u32; 10]);
+        let note = |viewed: &Vec<([u32; 10], super::ViewNote)>, w: &[u32; 10]| {
+            viewed.iter().find(|(x, _)| x == w).map(|&(_, n)| n)
+        };
+        let mut viewed = Vec::new();
+        // No texture yet for these words: nothing to wait for.
+        note_view(&mut viewed, &a, NoView);
+        assert_eq!(note(&viewed, &a), Some(NoView));
+        assert!(!view_young_at(note(&viewed, &a), 0));
+        // Then a view of them is made after all, with 7 submissions
+        // started: it is young until the seventh finishes, never old by
+        // the earlier note.
+        note_view(&mut viewed, &a, Made(7));
+        assert_eq!(note(&viewed, &a), Some(Made(7)));
+        assert!(view_young_at(note(&viewed, &a), 6));
+        assert!(!views_old_at(&viewed, 6));
+        assert!(!view_young_at(note(&viewed, &a), 7));
+        // The first making is kept: a later one, or a note of none, does
+        // not move it.
+        note_view(&mut viewed, &a, Made(12));
+        note_view(&mut viewed, &a, NoView);
+        assert_eq!(note(&viewed, &a), Some(Made(7)));
+        // One entry per view words.
+        note_view(&mut viewed, &b, NoView);
+        note_view(&mut viewed, &b, NoView);
+        assert_eq!(viewed.len(), 2);
     }
 
     #[test]
     fn held_under_wine_unwatched_on_windows_and_the_switch_decides_either_way() {
-        assert_eq!(view_age_mode_of(None, true), VIEW_AGE_HELD);
-        assert_eq!(view_age_mode_of(None, false), VIEW_AGE_UNWATCHED);
-        assert_eq!(view_age_mode_of(Some("0"), true), VIEW_AGE_COUNTED);
-        assert_eq!(view_age_mode_of(Some("0"), false), VIEW_AGE_COUNTED);
-        assert_eq!(view_age_mode_of(Some("1"), false), VIEW_AGE_HELD);
+        let mode = |v: Option<&str>, wine| view_age_mode_of(v.map(OsStr::new), wine);
+        assert_eq!(mode(None, true), VIEW_AGE_HELD);
+        assert_eq!(mode(None, false), VIEW_AGE_UNWATCHED);
+        assert_eq!(mode(Some("0"), true), VIEW_AGE_COUNTED);
+        assert_eq!(mode(Some("0"), false), VIEW_AGE_COUNTED);
+        assert_eq!(mode(Some("1"), false), VIEW_AGE_HELD);
+        // The switch words, as cmd leaves them (`set LARP_VIEW_AGE=0 && ...`).
+        assert_eq!(mode(Some("0 "), true), VIEW_AGE_COUNTED);
+        assert_eq!(mode(Some("OFF"), true), VIEW_AGE_COUNTED);
+        assert_eq!(mode(Some(" on"), false), VIEW_AGE_HELD);
+        // Empty or no switch word: the platform's default.
+        assert_eq!(mode(Some(""), true), VIEW_AGE_HELD);
+        assert_eq!(mode(Some(""), false), VIEW_AGE_UNWATCHED);
+        assert_eq!(mode(Some("maybe"), true), VIEW_AGE_HELD);
+        assert_eq!(mode(Some("maybe"), false), VIEW_AGE_UNWATCHED);
     }
 }
 
