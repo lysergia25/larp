@@ -65,6 +65,10 @@ pub(crate) struct Lowered {
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
     pub(super) user_rows: Vec<(i64, Option<V>)>,
+    /// For tests: each thread's own variable of the lowered IR, before clean-up, with the
+    /// number of stores to it (`bitcode::Module::private_stores`).
+    #[cfg(test)]
+    pub(super) private_stores: Vec<(String, usize)>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -108,6 +112,9 @@ enum Stop {
     /// and those of the first where each console wave can answer for itself
     /// ([`Lower::gone`]).
     Ask(Vec<usize>, Vec<usize>, Vec<usize>),
+    /// A program given the loop budget in which the group meets: redo without it
+    /// ([`LOOP_BUDGET`]).
+    DropBudget,
     Fail(ShaderError),
 }
 
@@ -136,11 +143,15 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 fn lower_with_ieee(parts: &Parts, fixed: &Fixed, ieee: &IeeeUses) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut no_budget = false;
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, fixed, ieee, &bad, &ask, &together, &wavewise).run() {
+        let mut l = Lower::new(parts, fixed, ieee, &bad, &ask, &together, &wavewise);
+        l.no_budget = no_budget;
+        match l.run() {
             Ok(l) => return Ok(l),
+            Err(Stop::DropBudget) => no_budget = true,
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
                     return Err(ShaderError::Unsupported {
@@ -672,6 +683,15 @@ struct MeshAllocPlan {
     early_return_empty: bool,
 }
 
+/// Whether a program's limited loops share one [`LOOP_BUDGET`] per thread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Budget {
+    Off,
+    /// With the thread's own variable (i32, 0 at the start) that counts the passes through its
+    /// limited loops' latches, made at the first latch that spends.
+    On(Option<V>),
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -889,11 +909,16 @@ struct Lower<'a> {
     /// counted header) whose one predecessor counted the iteration and folded the limit into
     /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
     latch_next: HashMap<usize, V>,
+    /// Lowered again without the budget: the group meets ([`Stop::DropBudget`]).
+    no_budget: bool,
+    /// Whether this program's limited loops share [`LOOP_BUDGET`].
+    budget: Budget,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
-    /// IR blocks in which the lowering put a group barrier.
+    /// IR blocks in which the lowering put a group barrier: every barrier that waits for the
+    /// group goes here, or [`LOOP_BUDGET`] may stop a thread the group then waits for.
     meets: Vec<usize>,
     /// The branches a stripped form left out ([`crate::ir::left`]): where the console's
     /// wave leaves (or skips a region) when it has no lane left, and every lane goes on
@@ -1148,6 +1173,26 @@ struct Span {
 /// program as killed (a pixel discards).
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
+
+/// Passes after which every limited loop of a compute thread is left, counted over all its
+/// limited loops together. Each loop's own limit is per entry into it, so where loops nest
+/// the limits multiply (4,096 per entry is 4,096^3 for the innermost of three), long enough
+/// for a dispatch to risk the driver resetting the host GPU.
+///
+/// Only where loops limited by [`LOOP_LIMIT`] nest (`Lower::nested_limits`), in compute
+/// programs not run as lane pairs and whose group never meets (no group barrier, of the
+/// program's or of the translation's): every other translation stays as it was. Each pass
+/// through a limited loop's latch spends one, whether or not it goes round again; from the
+/// pass that reaches the budget on, every limited loop of the thread takes the way its own
+/// limit takes: the loop's exit, or a return where the limit returns. The count is each
+/// thread's own, so the lanes of one wave may leave a loop at different passes.
+// shortcut: a compute thread whose limited loops genuinely take more than this in all is cut
+// short: a 16 x 16 group clearing a 4,096 x 4,096 image, each thread a 256 x 256 tile as a
+// nest, passes it.
+pub(super) const LOOP_BUDGET: u32 = 1 << 16;
+
+/// The name of the thread's own variable that holds its [`LOOP_BUDGET`] count.
+pub(super) const LOOP_BUDGET_VAR: &str = "loop_budget";
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
@@ -5757,6 +5802,8 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             latch_next: HashMap::new(),
+            no_budget: false,
+            budget: Budget::Off,
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -6465,6 +6512,15 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        if !self.no_budget
+            && !self.s.pixel
+            && self.s.mesh.is_none()
+            && self.s.threads.is_some()
+            && !LANE_PAIRS.get()
+            && self.nested_limits()
+        {
+            self.budget = Budget::On(None);
+        }
         if !self.left.is_empty() {
             // the innermost region around each block is that of the branch lowered last
             // (every region lies behind its branch, `ir::unfit`)
@@ -6625,6 +6681,11 @@ impl<'a> Lower<'a> {
         }
         self.fill_phis()?;
         self.settle_left()?;
+        if self.budget != Budget::Off && !self.meets.is_empty() {
+            // A thread stopped by the budget leaves loops, or the program, that the rest of its
+            // group goes on in: a meeting there would wait for it forever.
+            return Err(Stop::DropBudget);
+        }
         // A join made after the joins were filled would go out with no edge, which the host's
         // converter faults on: the program is refused instead.
         if !(self.pending_masks.is_empty()
@@ -6650,6 +6711,8 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        #[cfg(test)]
+        let private_stores = self.s.m.private_stores();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -6659,6 +6722,8 @@ impl<'a> Lower<'a> {
             typed_buffer_accesses,
             #[cfg(test)]
             user_rows,
+            #[cfg(test)]
+            private_stores,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -18977,7 +19042,8 @@ impl<'a> Lower<'a> {
 
     /// A back edge to header `to` (a back edge keeps its block, no
     /// critical-edge block): the count goes up; the result compares it with
-    /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
+    /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop), and in a budgeted program
+    /// the thread's count with [`LOOP_BUDGET`] too ([`Self::spend_budget`]).
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
         let (over, next) = self.count_ahead(to, p);
         if super::loop_report() {
@@ -19041,7 +19107,8 @@ impl<'a> Lower<'a> {
     /// Whether count `next` is at or above the iteration limit, in the current block.
     fn over_limit(&mut self, next: V) -> V {
         let limit = self.iteration_limit();
-        self.s.m.cmp(self.cur, pred::IUGE, next, limit)
+        let at_limit = self.s.m.cmp(self.cur, pred::IUGE, next, limit);
+        self.or_out_of_budget(at_limit)
     }
 
     /// The count of loop `to`'s next iteration and its comparison with the limit by `p`, made
@@ -19053,6 +19120,13 @@ impl<'a> Lower<'a> {
         let next = self.s.m.bin(c, Bin::Add, phi, one);
         let limit = self.iteration_limit();
         let over = self.s.m.cmp(c, p, next, limit);
+        let over = if self.budget != Budget::Off {
+            // (the same test of the shared count: below it goes on, at or above it stops)
+            let spent = self.spend_budget(p);
+            self.s.m.bin(c, if p == pred::IUGE { Bin::Or } else { Bin::And }, over, spent)
+        } else {
+            over
+        };
         (over, next)
     }
 
@@ -19076,6 +19150,50 @@ impl<'a> Lower<'a> {
             named => named,
         };
         self.s.m.i32(limit)
+    }
+
+    /// [`LOOP_BUDGET`]: one more latch pass on the thread's count, in the current block; the
+    /// count compared with the budget by `p`.
+    fn spend_budget(&mut self, p: u8) -> V {
+        let g = match self.budget {
+            Budget::On(Some(g)) => g,
+            _ => {
+                let zero = self.s.m.i32(0);
+                let g = self.s.m.private_global(LOOP_BUDGET_VAR, zero);
+                self.budget = Budget::On(Some(g));
+                g
+            }
+        };
+        let c = self.cur;
+        let was = self.s.m.load(c, g);
+        let one = self.s.m.i32(1);
+        let now = self.s.m.bin(c, Bin::Add, was, one);
+        self.s.m.store(c, g, now);
+        let budget = self.s.m.i32(LOOP_BUDGET);
+        self.s.m.cmp(c, p, now, budget)
+    }
+
+    /// `at_limit`, or the thread's count has reached [`LOOP_BUDGET`] (read back after this latch
+    /// pass spent it), in the current block: what stops a loop, for the loop report.
+    fn or_out_of_budget(&mut self, at_limit: V) -> V {
+        let Budget::On(Some(g)) = self.budget else {
+            return at_limit;
+        };
+        let c = self.cur;
+        let now = self.s.m.load(c, g);
+        let budget = self.s.m.i32(LOOP_BUDGET);
+        let spent = self.s.m.cmp(c, pred::IUGE, now, budget);
+        self.s.m.bin(c, Bin::Or, at_limit, spent)
+    }
+
+    /// Whether a loop limited by [`LOOP_LIMIT`] (a header in `counters`) lies inside another:
+    /// only then do the loops' limits multiply, so that a thread can run far past
+    /// [`LOOP_BUDGET`] before one meets its own limit.
+    fn nested_limits(&self) -> bool {
+        self.counters.len() > 1
+            && crate::ir::loops(&self.x.p.blocks).iter().any(|(h, body)| {
+                self.counters.contains_key(h) && self.counters.keys().any(|&o| o != *h && body[o])
+            })
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.

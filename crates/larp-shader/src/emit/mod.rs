@@ -109,6 +109,9 @@ mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
+/// One loop budget per thread where limited loops nest.
+#[cfg(test)]
+mod loop_budget_tests;
 mod made;
 mod own_bits;
 mod rect;
