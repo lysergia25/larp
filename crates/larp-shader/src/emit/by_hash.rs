@@ -197,8 +197,9 @@ pub(super) enum Rule {
     /// A console wave64 compute program on a host of 32-lane waves: before any other form
     /// for such a host, the program as the console runs it with every thread carrying two
     /// console lanes (`lane_pairs` in the parent module). A host wave then is a whole console
-    /// wave and gives the wave-wide values itself: no group barrier, no group memory but the
-    /// dword the host waves count themselves with. The entry's comment names the wave-wide
+    /// wave and gives the wave-wide values itself: no group barrier between host waves, and
+    /// no group memory but the dword the host waves count themselves with, or in a group of
+    /// one console wave the program's own. The entry's comment names the wave-wide
     /// values and why each half-wave's own would be wrong.
     LanePairs,
     /// A console wave64 compute program whose thread group is one console wave, on a host of
@@ -549,7 +550,8 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 /// as one digest (tags 1–7 for rules/tables, and tags 11–17 for scoped
 /// subsystems: `rayquery.rs` + `sites/plan.rs` for `sites`, `alike.rs` for
 /// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
-/// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32,
+/// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32 and
+/// for a one-wave wave64 CS with a loop there,
 /// `intersect.rs` for BVH ops, `lower/perm.rs` for `v_perm_b32`/`v_movrel*`,
 /// and `counted.rs` for backward branches); [`NO_RULES`] when none applies.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
@@ -756,17 +758,21 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_own_bits);
         any = true;
     }
+    let features = program.map_or(crate::gfx10::CodeFeatures::ALL, |p| {
+        crate::gfx10::scan_features(&p.patched_code())
+    });
+    // (`emit_forms` may also take lane pairs for a group of one console wave with a loop, once
+    // it has lowered the program: [`super::one_console_wave`])
+    let one_wave_loop = program.is_some_and(super::one_console_wave) && features.backward_branch;
     if host_wave32
-        && rule_of(h) == Some(Rule::LanePairs)
-        && program.is_none_or(|p| p.stage == crate::native::HwStage::Cs && p.wave64)
+        && (rule_of(h) == Some(Rule::LanePairs)
+            && program.is_none_or(|p| p.stage == crate::native::HwStage::Cs && p.wave64)
+            || one_wave_loop)
     {
         push_tag!(14);
         f.bytes(scoped_pairs);
         any = true;
     }
-    let features = program.map_or(crate::gfx10::CodeFeatures::ALL, |p| {
-        crate::gfx10::scan_features(&p.patched_code())
-    });
     if features.bvh {
         push_tag!(15);
         f.bytes(scoped_intersect);
@@ -1022,7 +1028,8 @@ mod tests {
         let to_bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
         const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0004;
 
-        // Tag 14: Rule::LanePairs only on wave64 CS targeting wave32 host.
+        // Tag 14: Rule::LanePairs on wave64 CS targeting wave32 host (one-wave programs with a
+        // loop: `tag14_keys_a_one_wave_program_with_a_loop_on_wave32`).
         let h_pairs = WHOLE
             .iter()
             .find(|(_, r)| *r == Rule::LanePairs)
@@ -1061,6 +1068,54 @@ mod tests {
         tags.clear();
         let _ = rules_digest(UNLISTED, None, Rules::default(), false, Some(&mut tags));
         assert!(tags.contains(&15) && tags.contains(&16) && tags.contains(&17), "{tags:?}");
+    }
+
+    /// A wave64 compute program of one console wave with a loop may take lane pairs once it
+    /// is lowered (`emit_forms`), with no rule by hash: `bitcode/pairs.rs` reaches its key on
+    /// a 32-lane host, and only there and only for such a program.
+    #[test]
+    fn tag14_keys_a_one_wave_program_with_a_loop_on_wave32() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0005;
+        assert_eq!(rule_of(UNLISTED), None);
+        let looping = |wave64: bool, threads: [u32; 3]| {
+            let mut p = cs_program(wave64, threads);
+            // s_nop, s_branch back to it, s_endpgm
+            p.code = [0xBF80_0000u32, 0xBF82_FFFE, 0xBF81_0000]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
+            p
+        };
+        let tags = |p: &crate::native::NativeProgram, host_wave32: bool| {
+            let mut tags = Vec::new();
+            let _ = rules_digest(
+                UNLISTED,
+                Some(p),
+                Rules::default(),
+                host_wave32,
+                Some(&mut tags),
+            );
+            tags
+        };
+        for threads in [[64, 1, 1], [8, 8, 1]] {
+            let p = looping(true, threads);
+            assert!(
+                tags(&p, true).contains(&14),
+                "{threads:?} on wave32: {:?}",
+                tags(&p, true)
+            );
+            assert!(!tags(&p, false).contains(&14), "{threads:?} on wave64");
+        }
+        assert!(
+            !tags(&looping(true, [128, 1, 1]), true).contains(&14),
+            "two console waves"
+        );
+        assert!(
+            !tags(&looping(false, [64, 1, 1]), true).contains(&14),
+            "console waves of 32"
+        );
+        let no_loop = cs_program(true, [64, 1, 1]);
+        assert!(!tags(&no_loop, true).contains(&14), "no loop");
     }
 
     #[test]
