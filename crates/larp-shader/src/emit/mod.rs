@@ -112,6 +112,9 @@ mod lower;
 /// `LARP_LOOP_EXIT`'s stuck flag is each invocation's own, run on the host GPU.
 #[cfg(all(test, windows))]
 mod loop_exit_tests;
+/// One loop budget per thread where limited loops nest.
+#[cfg(test)]
+mod loop_budget_tests;
 mod made;
 mod own_bits;
 mod rect;

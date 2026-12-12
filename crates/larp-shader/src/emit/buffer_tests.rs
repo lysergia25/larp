@@ -4698,4 +4698,137 @@ pub(super) mod gpu {
         let got = run(&host, &lt, &lt_cases, None).expect("cached readfirstlane, s0 > v0");
         assert_eq!(got, lt_expected, "cached-ballot readfirstlane, lanes 0..s0");
     }
+
+    /// The loop budget (`lower::LOOP_BUDGET`) on the device: loop O runs `v2` passes and, on
+    /// each, loop I runs `v1` passes (both leave by a test of the root constants, so both are
+    /// limited, I inside O, and both back edges are conditional branches back to their
+    /// headers). The thread stores `I passes in all << 8 | O passes`. Below the budget both
+    /// loops run as written; at it, both leave through their exits: I at the back edge that
+    /// reaches it, O at its next one.
+    #[test]
+    fn nested_loops_leave_at_the_threads_loop_budget() {
+        const fn vop2(op: u32, vdst: u32, src0: u16, vsrc1: u32) -> u32 {
+            op << 25 | vdst << 17 | vsrc1 << 9 | src0 as u32
+        }
+        const fn v_cmp_gt_u32(src0: u16, vsrc1: u32) -> u32 {
+            0x7C00_0000 | 0xC4 << 17 | vsrc1 << 9 | src0 as u32
+        }
+        const S_AND_EXEC_VCC: u32 = 0x8000_0000 | 0x0E << 23 | 126 << 16 | 106 << 8 | 126;
+        const fn s_cbranch_execnz(offset: i16) -> u32 {
+            0xBF89_0000 | offset as u16 as u32
+        }
+        const ONE: u16 = 129;
+        let (v_add, v_lshlrev, v_or) = (0x25, 0x1A, 0x1C);
+        let body = [
+            vop1(0x01, 6, 128), // v6 = 0: I passes in all
+            vop1(0x01, 7, 128), // v7 = 0: O passes
+            s_mov_b32(20, 126), // s20 = exec
+            // O: header
+            vop2(v_add, 7, ONE, 7),
+            vop1(0x01, 5, 128), // v5 = 0: I passes on this pass of O
+            s_mov_b32(22, 126), // s22 = exec
+            // I: header
+            vop2(v_add, 5, ONE, 5),
+            vop2(v_add, 6, ONE, 6),
+            v_cmp_gt_u32(vgpr(1), 5), // stay while v1 > v5
+            S_AND_EXEC_VCC,
+            s_cbranch_execnz(-5), // I -> I header
+            s_mov_b32(126, 22),
+            v_cmp_gt_u32(vgpr(2), 7), // stay while v2 > v7
+            S_AND_EXEC_VCC,
+            s_cbranch_execnz(-12), // O -> O header
+            s_mov_b32(126, 20),
+            vop2(v_lshlrev, 0, 136, 6), // v0 = v6 << 8
+            vop2(v_or, 0, vgpr(0), 7),  // v0 |= v7
+        ];
+        let shader = build_valu_cs(&body);
+        // the budget as a number, so a change to it is a change to this test too
+        let budget = 65_536;
+        assert_eq!(lower::LOOP_BUDGET, budget);
+        // below the budget; above it by about half (32 x 3,000 = 96,000 passes of I)
+        let cases = [[100, 8, 0, 0], [3000, 32, 0, 0]];
+        run_cases(&shader, &cases, |backend, [inner, outer, ..], got| {
+            let (i, o) = (got >> 8, got & 0xFF);
+            if inner * outer < budget {
+                assert_eq!(
+                    (i, o),
+                    (inner * outer, outer),
+                    "{backend}: below the budget, as written"
+                );
+            } else {
+                // each pass of I and of O spends one at its back edge: here the pass that
+                // reaches the budget is one of I's (21 passes of O take 63,021), so it is I's
+                // last, and O's back edge after it spends one more
+                assert!(
+                    o < outer,
+                    "{backend}: O left early, after {o} of {outer} passes"
+                );
+                assert_eq!(i + o, budget + 1, "{backend}: I {i} O {o}");
+            }
+        });
+    }
+
+    /// `nested_loops_leave_at_the_threads_loop_budget` with unconditional back edges (each
+    /// loop leaves by a branch past its latch, and the latch jumps back), where the limit, and
+    /// so the budget, returns from the program: the thread first stores a mark, which only a
+    /// thread that returned keeps.
+    #[test]
+    fn nested_loops_return_at_the_threads_loop_budget() {
+        const fn vop2(op: u32, vdst: u32, src0: u16, vsrc1: u32) -> u32 {
+            op << 25 | vdst << 17 | vsrc1 << 9 | src0 as u32
+        }
+        const fn v_cmp_gt_u32(src0: u16, vsrc1: u32) -> u32 {
+            0x7C00_0000 | 0xC4 << 17 | vsrc1 << 9 | src0 as u32
+        }
+        const S_AND_EXEC_VCC: u32 = 0x8000_0000 | 0x0E << 23 | 126 << 16 | 106 << 8 | 126;
+        const fn sopp(op: u32, offset: i16) -> u32 {
+            0xBF80_0000 | op << 16 | offset as u16 as u32
+        }
+        const ONE: u16 = 129;
+        const MARK: u32 = u32::MAX;
+        let (v_add, v_lshlrev, v_or) = (0x25, 0x1A, 0x1C);
+        let (s_branch, s_cbranch_execz) = (0x02, 0x08);
+        let mut body = vec![
+            vop1(0x01, 6, 128), // v6 = 0: I passes in all
+            vop1(0x01, 7, 128), // v7 = 0: O passes
+            vop1(0x01, 0, 193), // v0 = -1: the mark
+        ];
+        body.extend(buffer_store_dword(0, 8, 0));
+        body.extend([
+            s_mov_b32(20, 126), // s20 = exec
+            // O: header
+            vop2(v_add, 7, ONE, 7),
+            vop1(0x01, 5, 128), // v5 = 0: I passes on this pass of O
+            s_mov_b32(22, 126), // s22 = exec
+            // I: header
+            vop2(v_add, 5, ONE, 5),
+            vop2(v_add, 6, ONE, 6),
+            v_cmp_gt_u32(vgpr(1), 5), // stay while v1 > v5
+            S_AND_EXEC_VCC,
+            sopp(s_cbranch_execz, 1), // -> I exit
+            sopp(s_branch, -6),       // I latch -> I header
+            // I exit
+            s_mov_b32(126, 22),
+            v_cmp_gt_u32(vgpr(2), 7), // stay while v2 > v7
+            S_AND_EXEC_VCC,
+            sopp(s_cbranch_execz, 1), // -> O exit
+            sopp(s_branch, -14),      // O latch -> O header
+            // O exit
+            s_mov_b32(126, 20),
+            vop2(v_lshlrev, 0, 136, 6), // v0 = v6 << 8
+            vop2(v_or, 0, vgpr(0), 7),  // v0 |= v7
+        ]);
+        let shader = build_valu_cs(&body);
+        let budget = 65_536;
+        assert_eq!(lower::LOOP_BUDGET, budget);
+        let cases = [[100, 8, 0, 0], [3000, 32, 0, 0]];
+        run_cases(&shader, &cases, |backend, [inner, outer, ..], got| {
+            if inner * outer < budget {
+                let want = (inner * outer) << 8 | outer;
+                assert_eq!(got, want, "{backend}: below the budget, as written");
+            } else {
+                assert_eq!(got, MARK, "{backend}: at the budget the thread returns");
+            }
+        });
+    }
 }

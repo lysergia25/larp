@@ -116,7 +116,8 @@ struct Global {
     /// Its pointer type.
     ptr: Ty,
     space: u32,
-    /// An internal constant with this initialiser (a constant table).
+    /// An internal global with this initialiser: a constant table, or a variable if
+    /// `mutable`.
     init: Option<u32>,
     /// With `init`: an internal variable the program writes (each thread's own, as HLSL's
     /// `static`), not a constant.
@@ -1716,6 +1717,23 @@ impl Module {
         let void = self.void();
         self.push(block, void, Op::Store(ptr, value));
     }
+
+    /// For tests: each thread's own variable ([`Self::private_global`]) by name, with the
+    /// number of stores to it.
+    #[cfg(test)]
+    pub(super) fn private_stores(&self) -> Vec<(String, usize)> {
+        let stores = |n: usize| {
+            self.insts
+                .iter()
+                .filter(|i| matches!(i.op, Op::Store(V::Global(g), _) if g as usize == n))
+                .count()
+        };
+        (0..self.globals.len())
+            .filter(|&n| self.globals[n].mutable)
+            .map(|n| (self.globals[n].name.clone(), stores(n)))
+            .collect()
+    }
+
     pub fn atomic(&mut self, block: usize, op: Rmw, ptr: V, value: V) -> V {
         let ty = self.type_of(value);
         self.push(block, ty, Op::AtomicRmw(op, ptr, value))
